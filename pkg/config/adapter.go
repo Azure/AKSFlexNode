@@ -202,13 +202,13 @@ func kubeletConfiguration(cfg *Config) map[string]any {
 			"verbosity": cfg.Node.Kubelet.Verbosity,
 		},
 	}
-	if cfg.Node.Kubelet.ExperiementalSettings == nil {
+	if cfg.Node.Kubelet.ExperimentalSettings == nil {
 		return configuration
 	}
 
 	// The SDK's JSON-shaped clone keeps the overlay independent of the loaded config.
 	extra := (&agentconfig.AgentConfig{Kubelet: agentconfig.AgentKubeletConfig{
-		Configuration: cfg.Node.Kubelet.ExperiementalSettings,
+		Configuration: cfg.Node.Kubelet.ExperimentalSettings,
 	}}).DeepCopy().Kubelet.Configuration
 	mergeKubeletConfiguration(extra, configuration)
 	return extra

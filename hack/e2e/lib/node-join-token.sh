@@ -95,7 +95,7 @@ node_join_token() {
       | .node.kubelet.kubeReserved = {"cpu": $kubeReservedCPU, "memory": $kubeReservedMemory}
       | .node.kubelet.verbosity = 2
       | .node.kubelet.imageGCHighThreshold = 85
-      | .node.kubelet.experiementalSettings = {
+      | .node.kubelet.experimentalSettings = {
           "serializeImagePulls": false,
           "maxParallelImagePulls": 4,
           "imageGCHighThresholdPercent": 95,

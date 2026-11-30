@@ -38,8 +38,8 @@ func TestKubeletServerTLSBootstrap(t *testing.T) {
 		{name: "default", json: `{}`, want: true},
 		{name: "explicitly enabled", json: `{"node":{"kubelet":{"serverTLSBootstrap":true}}}`, want: true},
 		{name: "explicitly disabled", json: `{"node":{"kubelet":{"serverTLSBootstrap":false}}}`, want: false},
-		{name: "default overrides extra", json: `{"node":{"kubelet":{"experiementalSettings":{"serverTLSBootstrap":false}}}}`, want: true},
-		{name: "explicit setting overrides extra", json: `{"node":{"kubelet":{"serverTLSBootstrap":false,"experiementalSettings":{"serverTLSBootstrap":true}}}}`, want: false},
+		{name: "default overrides extra", json: `{"node":{"kubelet":{"experimentalSettings":{"serverTLSBootstrap":false}}}}`, want: true},
+		{name: "explicit setting overrides extra", json: `{"node":{"kubelet":{"serverTLSBootstrap":false,"experimentalSettings":{"serverTLSBootstrap":true}}}}`, want: false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
