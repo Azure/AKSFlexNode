@@ -22,7 +22,6 @@ import (
 	"github.com/Azure/AKSFlexNode/pkg/config"
 	"github.com/Azure/AKSFlexNode/pkg/internal/agentdeployment"
 	"github.com/Azure/AKSFlexNode/pkg/yurthub"
-	machinav1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	"github.com/Azure/unbounded/pkg/agent/daemon"
 )
 
@@ -78,11 +77,6 @@ func Run(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 		Cache: ctrlcache.Options{
 			ByObject: map[client.Object]ctrlcache.ByObject{
 				&corev1.Node{}: {
-					Field: fields.OneTermEqualSelector("metadata.name", nodeName),
-				},
-				// The registry-auth controller watches only the Machine named
-				// after this node.
-				&machinav1alpha3.Machine{}: {
 					Field: fields.OneTermEqualSelector("metadata.name", nodeName),
 				},
 			},
@@ -177,10 +171,7 @@ func Run(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 	); err != nil {
 		return fmt.Errorf("setup daemon controller: %w", err)
 	}
-	if err := setupRegistryAuth(mgr, log, cfg, store, nodeName, gate); err != nil {
-		return fmt.Errorf("setup registry-auth controller: %w", err)
-	}
-	go registerMachine(mgrCtx, log, directClient, nodeName, cfg.Bootstrap.Isolation)
+	go runRegistryAuth(mgrCtx, log, restCfg, mgr.GetRESTMapper(), directClient, cfg, store, nodeName, gate)
 
 	go func() {
 		ctx := mgrCtx

@@ -2,8 +2,12 @@ package daemon
 
 import (
 	"context"
+	"math"
 	"testing"
+	"time"
 
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -119,4 +123,46 @@ func TestStartupGateIsOpen(t *testing.T) {
 	if gate.isOpen() {
 		t.Fatal("gate is open while the daemon is stopping")
 	}
+}
+
+// machineServedAfter is a RESTMapper that serves the Machine kind only after a
+// number of lookups, like a cluster where Unbounded is installed later.
+type machineServedAfter struct {
+	apimeta.RESTMapper
+	lookups, after int
+}
+
+func (m *machineServedAfter) RESTMapping(gk schema.GroupKind, versions ...string) (*apimeta.RESTMapping, error) {
+	m.lookups++
+	if m.lookups <= m.after {
+		return nil, &apimeta.NoKindMatchError{GroupKind: gk, SearchedVersions: versions}
+	}
+	return &apimeta.RESTMapping{}, nil
+}
+
+func TestWaitForMachineAPI(t *testing.T) {
+	t.Parallel()
+
+	t.Run("starts once the cluster serves the Machine API", func(t *testing.T) {
+		t.Parallel()
+
+		mapper := &machineServedAfter{after: 2}
+		if !waitForMachineAPI(context.Background(), discardLogger(), mapper, time.Millisecond) {
+			t.Fatal("waitForMachineAPI = false, want true once the API is served")
+		}
+		if mapper.lookups != 3 {
+			t.Fatalf("lookups = %d, want 3", mapper.lookups)
+		}
+	})
+
+	t.Run("gives up when the daemon stops first", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+
+		if waitForMachineAPI(ctx, discardLogger(), &machineServedAfter{after: math.MaxInt}, time.Millisecond) {
+			t.Fatal("waitForMachineAPI = true, want false on a cluster that never serves the API")
+		}
+	})
 }

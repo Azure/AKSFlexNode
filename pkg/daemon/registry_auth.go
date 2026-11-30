@@ -10,8 +10,13 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
+	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"github.com/Azure/AKSFlexNode/pkg/config"
 	machinav1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
@@ -24,6 +29,70 @@ const (
 	registryAuthStateDirName   = "registry-auth"
 	machineRegistrationRetry   = time.Minute
 )
+
+// runRegistryAuth runs managed registry auth once the cluster serves the
+// Unbounded Machine API: the shared registry-auth controller, in a manager whose
+// cache holds only this node's Machine, and this node's Machine registration.
+// The daemon's own manager never depends on that API, because a cache setting or
+// watch for a kind the cluster does not serve stops a manager, and clusters
+// without Unbounded never serve it.
+func runRegistryAuth(ctx context.Context, log *slog.Logger, restCfg *rest.Config, mapper apimeta.RESTMapper, c client.Client, cfg *config.Config, store stateStore, nodeName string, gate *startupGate) {
+	if !waitForMachineAPI(ctx, log, mapper, machineRegistrationRetry) {
+		return
+	}
+
+	mgr, err := ctrl.NewManager(restCfg, manager.Options{
+		Scheme: newScheme(),
+		Metrics: metricsserver.Options{
+			BindAddress: "0",
+		},
+		Cache: ctrlcache.Options{
+			ByObject: map[client.Object]ctrlcache.ByObject{
+				&machinav1alpha3.Machine{}: {
+					Field: fields.OneTermEqualSelector("metadata.name", nodeName),
+				},
+			},
+		},
+	})
+	if err != nil {
+		log.Error("Registry-auth manager setup failed", "error", err)
+		return
+	}
+	if err := setupRegistryAuth(mgr, log, cfg, store, nodeName, gate); err != nil {
+		log.Error("Registry-auth controller setup failed", "error", err)
+		return
+	}
+
+	go registerMachine(ctx, log, c, nodeName, cfg.Bootstrap.Isolation)
+
+	if err := mgr.Start(ctx); err != nil {
+		log.Error("Registry-auth manager stopped", "error", err)
+	}
+}
+
+// waitForMachineAPI reports whether the cluster serves the Unbounded Machine
+// API, checking every interval until it does or ctx ends.
+func waitForMachineAPI(ctx context.Context, log *slog.Logger, mapper apimeta.RESTMapper, interval time.Duration) bool {
+	gvk := machinav1alpha3.GroupVersion.WithKind("Machine")
+	logged := false
+
+	for {
+		_, err := mapper.RESTMapping(gvk.GroupKind(), gvk.Version)
+		if err == nil {
+			return true
+		}
+		if !logged {
+			log.Info("Unbounded Machine API is not served; managed registry auth starts when it is", "error", err)
+			logged = true
+		}
+
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(interval):
+		}
+	}
+}
 
 // setupRegistryAuth runs the shared Unbounded registry-auth reconciler against
 // the Machine this node registers. When the Unbounded operator delivers a
@@ -67,9 +136,8 @@ func registryAuthActive(ctx context.Context, cfg *config.Config, store stateStor
 
 // registerMachine keeps an Unbounded Machine named after this node, so the
 // Unbounded operator can deliver the registry-auth policy to it and read back
-// the node's condition. It retries until the Machine exists: the Machine API, or
-// the access the Unbounded operator grants Flex daemons, may be installed after
-// the node joins.
+// the node's condition. It retries until the Machine exists: the access the
+// Unbounded operator grants Flex daemons may be installed after the node joins.
 func registerMachine(ctx context.Context, log *slog.Logger, c client.Client, name string, mode isolation.Mode) {
 	for {
 		err := ensureMachine(ctx, c, name, mode)
