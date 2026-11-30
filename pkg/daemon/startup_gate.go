@@ -34,6 +34,17 @@ func (g *startupGate) wait(ctx context.Context) error {
 	}
 }
 
+// isOpen reports, without blocking, whether startup opened the gate and the
+// daemon is not stopping.
+func (g *startupGate) isOpen() bool {
+	select {
+	case <-g.ready:
+		return !g.stopping.Load()
+	default:
+		return false
+	}
+}
+
 type gatedMachineOperationReconciler struct {
 	delegate agentdaemon.MachineOperationRequestReconciler
 	gate     *startupGate
