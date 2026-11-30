@@ -274,7 +274,7 @@ Provider paths must be clean absolute machine paths without whitespace or system
 
 The image credential provider executes a plugin to obtain short-lived pull credentials; it does not place registry passwords or tokens in the FlexNode configuration. Do not store static registry credentials in this file or provider configuration.
 
-### Extra Kubelet Configuration
+### Experimental Kubelet Settings
 
 `node.kubelet.experiementalSettings` passes additional fields to the SDK's kubelet configuration overlay in all worker modes. Flex does not validate the Kubernetes-version-specific schema or guarantee that a field is supported by every Kubernetes version. Choose keys and value types from the target version's `KubeletConfiguration` API.
 
