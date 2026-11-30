@@ -1156,7 +1156,7 @@ func (c *KubeletConfig) validate() error {
 
 	kubelet := agentconfig.AgentKubeletConfig{
 		KubeconfigData: []byte(c.KubeconfigData),
-		Configuration:  c.ExperiementalSettings,
+		Configuration:  maps.Clone(c.ExperiementalSettings),
 	}
 	if c.ImageCredentialProvider != nil {
 		kubelet.ImageCredentialProvider = &agentconfig.ImageCredentialProvider{

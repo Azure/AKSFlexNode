@@ -95,7 +95,9 @@ func TestKubeletExperiementalSettingsValidation(t *testing.T) {
 		extra   map[string]any
 		wantErr string
 	}{
+		{name: "absent"},
 		{name: "image pull settings", extra: map[string]any{"serializeImagePulls": false, "maxParallelImagePulls": 4}},
+		{name: "nested settings", extra: map[string]any{"logging": map[string]any{"format": "json"}, "allowedUnsafeSysctls": []any{"example"}}},
 		{name: "version specific fields are untyped", extra: map[string]any{"futureKubeletField": true}},
 		{name: "authorization mode", extra: map[string]any{"authorization": map[string]any{"mode": "AlwaysAllow"}}, wantErr: "authorization.mode"},
 		{name: "non JSON value", extra: map[string]any{"example": make(chan int)}, wantErr: "JSON-compatible"},
@@ -112,6 +114,7 @@ func TestKubeletExperiementalSettingsValidation(t *testing.T) {
 			t.Parallel()
 			cfg := &Config{Node: NodeConfig{Kubelet: KubeletConfig{ExperiementalSettings: tt.extra}}}
 			cfg.setNodeDefaults()
+			before, marshalErr := json.Marshal(tt.extra)
 			err := cfg.Node.Kubelet.validate()
 			if tt.wantErr == "" {
 				if err != nil {
@@ -119,6 +122,12 @@ func TestKubeletExperiementalSettingsValidation(t *testing.T) {
 				}
 			} else if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("validate error = %v, want substring %q", err, tt.wantErr)
+			}
+			if marshalErr == nil {
+				after, err := json.Marshal(cfg.Node.Kubelet.ExperiementalSettings)
+				if err != nil || string(after) != string(before) {
+					t.Fatalf("settings changed during validation: before %s, after %s, error %v", before, after, err)
+				}
 			}
 		})
 	}
