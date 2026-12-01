@@ -171,7 +171,7 @@ func Run(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 	); err != nil {
 		return fmt.Errorf("setup daemon controller: %w", err)
 	}
-	go runRegistryAuth(mgrCtx, log, restCfg, mgr.GetRESTMapper(), directClient, cfg, store, nodeName, gate)
+	go runRegistryAuth(mgrCtx, log, restCfg, cfg, store, nodeName, gate)
 
 	go func() {
 		ctx := mgrCtx
