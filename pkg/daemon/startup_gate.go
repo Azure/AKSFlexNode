@@ -46,8 +46,9 @@ func (g *startupGate) isOpen() bool {
 }
 
 type gatedMachineOperationReconciler struct {
-	delegate agentdaemon.MachineOperationRequestReconciler
-	gate     *startupGate
+	delegate  agentdaemon.MachineOperationRequestReconciler
+	gate      *startupGate
+	lifecycle lifecycleLock
 }
 
 func (r gatedMachineOperationReconciler) SetupController(b *builder.TypedBuilder[agentdaemon.Request]) *builder.TypedBuilder[agentdaemon.Request] {
@@ -63,12 +64,18 @@ func (r gatedMachineOperationReconciler) ReconcileMachineOperation(ctx context.C
 		return ctrl.Result{}, nil
 	}
 
+	if !r.lifecycle.tryLock() {
+		return ctrl.Result{RequeueAfter: lifecycleLockRetry}, nil
+	}
+	defer r.lifecycle.unlock()
+
 	return r.delegate.ReconcileMachineOperation(ctx, name)
 }
 
 type gatedRepaveReconciler struct {
-	delegate agentdaemon.RepaveReconciler
-	gate     *startupGate
+	delegate  agentdaemon.RepaveReconciler
+	gate      *startupGate
+	lifecycle lifecycleLock
 }
 
 func (r gatedRepaveReconciler) SetupController(b *builder.TypedBuilder[agentdaemon.Request]) *builder.TypedBuilder[agentdaemon.Request] {
@@ -83,6 +90,11 @@ func (r gatedRepaveReconciler) ReconcileRepave(ctx context.Context, source strin
 	if r.gate.stopping.Load() {
 		return ctrl.Result{}, nil
 	}
+
+	if !r.lifecycle.tryLock() {
+		return ctrl.Result{RequeueAfter: lifecycleLockRetry}, nil
+	}
+	defer r.lifecycle.unlock()
 
 	return r.delegate.ReconcileRepave(ctx, source)
 }
