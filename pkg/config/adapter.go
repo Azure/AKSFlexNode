@@ -68,6 +68,7 @@ func ToAgentConfig(cfg *Config, machineName string) *agentconfig.AgentConfig {
 		},
 		Kubelet: agentconfig.AgentKubeletConfig{
 			ApiServer:          cfg.APIServerURL(),
+			ConfigDir:          cfg.Node.Kubelet.ConfigDir,
 			NodeIP:             cfg.Node.Kubelet.NodeIP,
 			Labels:             kubeletNodeLabels(cfg),
 			RegisterWithTaints: cfg.Node.Taints,
