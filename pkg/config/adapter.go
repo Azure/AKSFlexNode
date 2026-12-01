@@ -68,6 +68,7 @@ func ToAgentConfig(cfg *Config, machineName string) *agentconfig.AgentConfig {
 		},
 		Kubelet: agentconfig.AgentKubeletConfig{
 			ApiServer:          cfg.APIServerURL(),
+			ConfigDir:          cfg.Node.Kubelet.ConfigDir,
 			NodeIP:             cfg.Node.Kubelet.NodeIP,
 			Labels:             kubeletNodeLabels(cfg),
 			RegisterWithTaints: cfg.Node.Taints,
@@ -190,23 +191,25 @@ func kubeletConfiguration(cfg *Config) map[string]any {
 		maxPods = defaultMaxPods
 	}
 
+	serverTLSBootstrap := cfg.Node.Kubelet.ServerTLSBootstrap
 	configuration := map[string]any{
 		"maxPods":                     maxPods,
 		"systemReserved":              systemReservedOrDefault(cfg),
 		"kubeReserved":                kubeReservedOrDefault(cfg, maxPods),
+		"serverTLSBootstrap":          serverTLSBootstrap == nil || *serverTLSBootstrap,
 		"imageGCHighThresholdPercent": cfg.Node.Kubelet.ImageGCHighThreshold,
 		"imageGCLowThresholdPercent":  cfg.Node.Kubelet.ImageGCLowThreshold,
 		"logging": map[string]any{
 			"verbosity": cfg.Node.Kubelet.Verbosity,
 		},
 	}
-	if cfg.Node.Kubelet.ExtraConfiguration == nil {
+	if cfg.Node.Kubelet.ExperimentalSettings == nil {
 		return configuration
 	}
 
 	// The SDK's JSON-shaped clone keeps the overlay independent of the loaded config.
 	extra := (&agentconfig.AgentConfig{Kubelet: agentconfig.AgentKubeletConfig{
-		Configuration: cfg.Node.Kubelet.ExtraConfiguration,
+		Configuration: cfg.Node.Kubelet.ExperimentalSettings,
 	}}).DeepCopy().Kubelet.Configuration
 	mergeKubeletConfiguration(extra, configuration)
 	return extra

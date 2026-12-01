@@ -295,9 +295,12 @@ func (cfg *Config) BootstrapDisconnectToleranceEnabled() bool {
 
 // KubeletConfig holds kubelet-specific configuration settings.
 type KubeletConfig struct {
-	// ExtraConfiguration passes through additional KubeletConfiguration fields.
+	// ExperimentalSettings passes through additional KubeletConfiguration fields.
 	// Supported keys and value types depend on the configured Kubernetes version.
-	ExtraConfiguration map[string]any `json:"extraConfiguration,omitempty"`
+	ExperimentalSettings map[string]any `json:"experimentalSettings,omitempty"`
+
+	// ConfigDir is the path in the worker to drop-ins kubelet loads after the generated configuration.
+	ConfigDir string `json:"configDir,omitempty"`
 
 	Verbosity            int               `json:"verbosity"`
 	ImageGCHighThreshold int               `json:"imageGCHighThreshold"`
@@ -308,6 +311,9 @@ type KubeletConfig struct {
 	NodeIP               string            `json:"nodeIP"`                   // IP address to advertise as the node's primary IP (--node-ip kubelet flag)
 	SystemReserved       map[string]string `json:"systemReserved,omitempty"` // Resources reserved for OS system daemons; defaults to zero
 	KubeReserved         map[string]string `json:"kubeReserved,omitempty"`   // Resources reserved for Kubernetes daemons; defaults follow AKS guidance
+
+	// ServerTLSBootstrap overrides kubelet serving certificate rotation, which defaults to enabled.
+	ServerTLSBootstrap *bool `json:"serverTLSBootstrap,omitempty"`
 
 	// ImageCredentialProvider configures kubelet's exec image credential
 	// provider. The referenced paths are inside the nspawn machine.
@@ -1152,8 +1158,9 @@ func (c *KubeletConfig) validate() error {
 	}
 
 	kubelet := agentconfig.AgentKubeletConfig{
+		ConfigDir:      c.ConfigDir,
 		KubeconfigData: []byte(c.KubeconfigData),
-		Configuration:  c.ExtraConfiguration,
+		Configuration:  maps.Clone(c.ExperimentalSettings),
 	}
 	if c.ImageCredentialProvider != nil {
 		kubelet.ImageCredentialProvider = &agentconfig.ImageCredentialProvider{

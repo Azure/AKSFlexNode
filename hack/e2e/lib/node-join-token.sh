@@ -16,11 +16,11 @@ readonly _E2E_NODE_JOIN_TOKEN_LOADED=1
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 # ---------------------------------------------------------------------------
-# node_join_token - Join the Token VM, with the build under test or, given a
-# release tag, with that release
+# node_join_token - Join the Token VM with the build under test or a release tag.
+# The optional config directory must already exist on the host.
 # ---------------------------------------------------------------------------
 node_join_token() {
-  local release="${1:-}" isolation="${2:-nspawn}"
+  local release="${1:-}" isolation="${2:-nspawn}" config_dir="${3:-}"
   case "${isolation}" in nspawn|none|container) ;; *) log_error "Unknown worker isolation: ${isolation}"; return 1 ;; esac
   log_section "Joining Token Node${release:+ with ${release}}"
   local start
@@ -73,6 +73,7 @@ node_join_token() {
   jq \
     --arg nodeIP "${vm_private_ip}" \
     --arg isolation "${isolation}" \
+    --arg configDir "${config_dir}" \
     --arg machineEndpointURL "${E2E_CONTROLLER_SERVICE_PROXY_PATH}" \
     --arg kubernetesVersion "${E2E_KUBERNETES_VERSION}" \
     --arg containerdVersion "${E2E_CONTAINERD_VERSION}" \
@@ -95,7 +96,13 @@ node_join_token() {
       | .node.kubelet.kubeReserved = {"cpu": $kubeReservedCPU, "memory": $kubeReservedMemory}
       | .node.kubelet.verbosity = 2
       | .node.kubelet.imageGCHighThreshold = 85
-      | .node.kubelet.extraConfiguration = {
+      | if $configDir == "" then . else
+          .node.kubelet.configDir = $configDir
+          | if $isolation == "nspawn" then
+              .bootstrap.additionalHostMounts += [{source: $configDir, readOnly: true}]
+            else . end
+        end
+      | .node.kubelet.experimentalSettings = {
           "serializeImagePulls": false,
           "maxParallelImagePulls": 4,
           "imageGCHighThresholdPercent": 95,

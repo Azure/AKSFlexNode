@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-func TestKubeletExtraConfiguration(t *testing.T) {
+func TestKubeletExperimentalSettings(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -62,7 +62,7 @@ func TestKubeletExtraConfiguration(t *testing.T) {
 				want[key] = value
 			}
 			if tt.extra != "" {
-				if err := json.Unmarshal([]byte(tt.extra), &cfg.Node.Kubelet.ExtraConfiguration); err != nil {
+				if err := json.Unmarshal([]byte(tt.extra), &cfg.Node.Kubelet.ExperimentalSettings); err != nil {
 					t.Fatalf("unmarshal extra configuration: %v", err)
 				}
 			}
@@ -87,7 +87,7 @@ func TestKubeletExtraConfiguration(t *testing.T) {
 	}
 }
 
-func TestKubeletExtraConfigurationValidation(t *testing.T) {
+func TestKubeletExperimentalSettingsValidation(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -95,7 +95,9 @@ func TestKubeletExtraConfigurationValidation(t *testing.T) {
 		extra   map[string]any
 		wantErr string
 	}{
+		{name: "absent"},
 		{name: "image pull settings", extra: map[string]any{"serializeImagePulls": false, "maxParallelImagePulls": 4}},
+		{name: "nested settings", extra: map[string]any{"logging": map[string]any{"format": "json"}, "allowedUnsafeSysctls": []any{"example"}}},
 		{name: "version specific fields are untyped", extra: map[string]any{"futureKubeletField": true}},
 		{name: "authorization mode", extra: map[string]any{"authorization": map[string]any{"mode": "AlwaysAllow"}}, wantErr: "authorization.mode"},
 		{name: "non JSON value", extra: map[string]any{"example": make(chan int)}, wantErr: "JSON-compatible"},
@@ -110,8 +112,9 @@ func TestKubeletExtraConfigurationValidation(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			cfg := &Config{Node: NodeConfig{Kubelet: KubeletConfig{ExtraConfiguration: tt.extra}}}
+			cfg := &Config{Node: NodeConfig{Kubelet: KubeletConfig{ExperimentalSettings: tt.extra}}}
 			cfg.setNodeDefaults()
+			before, marshalErr := json.Marshal(tt.extra)
 			err := cfg.Node.Kubelet.validate()
 			if tt.wantErr == "" {
 				if err != nil {
@@ -120,13 +123,19 @@ func TestKubeletExtraConfigurationValidation(t *testing.T) {
 			} else if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("validate error = %v, want substring %q", err, tt.wantErr)
 			}
+			if marshalErr == nil {
+				after, err := json.Marshal(cfg.Node.Kubelet.ExperimentalSettings)
+				if err != nil || string(after) != string(before) {
+					t.Fatalf("settings changed during validation: before %s, after %s, error %v", before, after, err)
+				}
+			}
 		})
 	}
 }
 
-func TestKubeletExtraConfigurationTypedDefaultsWin(t *testing.T) {
+func TestKubeletExperimentalSettingsTypedDefaultsWin(t *testing.T) {
 	t.Parallel()
-	cfg := &Config{Node: NodeConfig{Kubelet: KubeletConfig{ExtraConfiguration: map[string]any{
+	cfg := &Config{Node: NodeConfig{Kubelet: KubeletConfig{ExperimentalSettings: map[string]any{
 		"maxPods":                     1,
 		"imageGCHighThresholdPercent": 95,
 		"imageGCLowThresholdPercent":  90,
@@ -134,7 +143,7 @@ func TestKubeletExtraConfigurationTypedDefaultsWin(t *testing.T) {
 	}}}}
 	cfg.setNodeDefaults()
 	baseline := cfg.DeepCopy()
-	baseline.Node.Kubelet.ExtraConfiguration = nil
+	baseline.Node.Kubelet.ExperimentalSettings = nil
 	got, err := json.Marshal(kubeletConfiguration(cfg))
 	if err != nil {
 		t.Fatal(err)
@@ -148,22 +157,22 @@ func TestKubeletExtraConfigurationTypedDefaultsWin(t *testing.T) {
 	}
 }
 
-func TestKubeletExtraConfigurationJSONAndCopy(t *testing.T) {
+func TestKubeletExperimentalSettingsJSONAndCopy(t *testing.T) {
 	t.Parallel()
 	var cfg Config
-	if err := json.Unmarshal([]byte(`{"node":{"kubelet":{"extraConfiguration":{"serializeImagePulls":false,"maxParallelImagePulls":4,"logging":{"format":"json"}}}}}`), &cfg); err != nil {
+	if err := json.Unmarshal([]byte(`{"node":{"kubelet":{"experimentalSettings":{"serializeImagePulls":false,"maxParallelImagePulls":4,"logging":{"format":"json"}}}}}`), &cfg); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
 	copy := cfg.DeepCopy()
 	if copy == nil || !reflect.DeepEqual(copy, &cfg) {
 		t.Fatal("deep copy did not preserve extra configuration")
 	}
-	logging, ok := copy.Node.Kubelet.ExtraConfiguration["logging"].(map[string]any)
+	logging, ok := copy.Node.Kubelet.ExperimentalSettings["logging"].(map[string]any)
 	if !ok {
 		t.Fatal("copied logging configuration is not an object")
 	}
 	logging["format"] = "text"
-	copy.Node.Kubelet.ExtraConfiguration["maxParallelImagePulls"] = float64(8)
+	copy.Node.Kubelet.ExperimentalSettings["maxParallelImagePulls"] = float64(8)
 	if reflect.DeepEqual(copy, &cfg) {
 		t.Fatal("copy did not change")
 	}
@@ -171,7 +180,7 @@ func TestKubeletExtraConfigurationJSONAndCopy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	if !strings.Contains(string(data), `"serializeImagePulls":false`) || !strings.Contains(string(data), `"maxParallelImagePulls":4`) || !strings.Contains(string(data), `"format":"json"`) {
+	if !strings.Contains(string(data), `"experimentalSettings":{`) || strings.Contains(string(data), `"extraConfiguration":`) || !strings.Contains(string(data), `"serializeImagePulls":false`) || !strings.Contains(string(data), `"maxParallelImagePulls":4`) || !strings.Contains(string(data), `"format":"json"`) {
 		t.Fatalf("original extra configuration changed: %s", data)
 	}
 }
