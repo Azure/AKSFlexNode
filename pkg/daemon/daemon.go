@@ -23,6 +23,7 @@ import (
 	"github.com/Azure/AKSFlexNode/pkg/internal/agentdeployment"
 	"github.com/Azure/AKSFlexNode/pkg/yurthub"
 	"github.com/Azure/unbounded/pkg/agent/daemon"
+	"github.com/Azure/unbounded/pkg/agent/registryauth"
 )
 
 const (
@@ -121,11 +122,17 @@ func Run(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 		return fmt.Errorf("create hub node client: %w", err)
 	}
 	hub := yurthub.NewReconciler(log, nodeName, cfg.Azure.TargetAgentPoolName, cfg.APIServerURL(), hubClient.CoreV1().Nodes(), time.Duration(cfg.Agent.MachineReconcileInterval))
+	// Lifecycle work and registry-auth passes change the same kubelet, so they
+	// take turns. Lifecycle work reports each worker start and restart, so
+	// registry auth reapplies the managed credential provider at once.
+	lifecycle := newLifecycleLock()
+	stackChanges := registryauth.NewChanges()
+	lifecycleWorker := stackChangeRuntime{Runtime: worker, changes: stackChanges}
 	repaves, err := newRepaveReconciler(repaveReconcilerOptions{
 		Log:                      log,
 		Machines:                 machines,
 		Client:                   mgr.GetClient(),
-		Runtime:                  worker,
+		Runtime:                  lifecycleWorker,
 		State:                    store,
 		Config:                   cfg,
 		Refresher:                bootstrapDataRefresherForConfig(cfg),
@@ -147,7 +154,7 @@ func Run(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 		NodeName:             nodeName,
 		AKSMachineName:       aksMachineName,
 		MachineOperationMode: cfg.Agent.MachineOperationMode,
-		Runtime:              worker,
+		Runtime:              lifecycleWorker,
 		State:                store,
 		Config:               cfg,
 		Uninstall:            agentdeployment.UninstallService,
@@ -166,11 +173,12 @@ func Run(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 	if err := daemon.SetupController(
 		"aks-flex-node-daemon",
 		mgr,
-		gatedMachineOperationReconciler{delegate: machineOperations.reconciler, gate: gate},
-		gatedRepaveReconciler{delegate: repaves, gate: gate},
+		gatedMachineOperationReconciler{delegate: machineOperations.reconciler, gate: gate, lifecycle: lifecycle},
+		gatedRepaveReconciler{delegate: repaves, gate: gate, lifecycle: lifecycle},
 	); err != nil {
 		return fmt.Errorf("setup daemon controller: %w", err)
 	}
+	go runRegistryAuth(mgrCtx, log, restCfg, cfg, store, nodeName, gate, lifecycle, stackChanges)
 
 	go func() {
 		ctx := mgrCtx

@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Support Unbounded managed ACR authentication on Flex workers. The agent runs Unbounded's registry-auth reconciler, which configures the stock ACR kubelet credential provider when the Unbounded operator publishes a managed policy, restarts the kubelet at the node's turn in a fleet-wide restart window, and reports the result in labels on the node. Registry-auth passes never overlap repaves or machine operations, and a worker start or restart triggers one at once, so the provider is back within seconds of a repave or NodeReboot. It needs no Unbounded Machine; Unbounded grants the `aks-flex-node-daemons` group read access to the published policy, and clusters without Unbounded are unaffected ([#493](https://github.com/Azure/AKSFlexNode/pull/493)).
+
 ### Changed
 
 - Enable kubelet serving certificate rotation by default. Kubelet requests a cluster-signed serving certificate; the cluster must approve and sign the request. Existing nodes pick up the default when the agent regenerates their kubelet configuration, not on an agent-only upgrade ([#485](https://github.com/Azure/AKSFlexNode/pull/485)).
