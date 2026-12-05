@@ -548,8 +548,22 @@ esac
 REMOTE
 }
 
+_isolation_validate_kubelet_config_dir() {
+  local vm_name="$1" vm_ip="$2" applied generated effective
+  applied="$(_read_applied_kubelet_config "${vm_ip}")" || return 1
+  generated="$(_applied_kubelet_value "${applied}" imageGCLowThresholdPercent)"
+  effective="$(kubectl get --request-timeout=20s --raw "/api/v1/nodes/${vm_name}/proxy/configz" \
+    | jq -er '.kubeletconfig.imageGCLowThresholdPercent')" || return 1
+  if [[ "${generated}" != 80 || "${effective}" != 75 ]]; then
+    log_error "Kubelet imageGCLowThresholdPercent on '${vm_name}': generated='${generated}', live='${effective}'; want generated=80 and live=75"
+    return 1
+  fi
+  log_success "Kubelet configDir drop-in overrides the generated image GC low threshold on '${vm_name}'"
+}
+
 isolation_all() {
-  local vm_ip vm_name mode joined
+  local vm_ip vm_name mode joined worker_config_dir
+  local config_dir=/var/lib/aks-flex-node-e2e/kubelet.conf.d
   vm_ip="$(state_get token_vm_ip)"
   vm_name="$(state_get token_vm_name)"
   _agent_upgrade_ensure_api
@@ -560,30 +574,56 @@ isolation_all() {
   else
     remote_exec "${vm_ip}" 'if [[ -x /opt/unbounded/agent/bin/aks-flex-node ]]; then sudo /opt/unbounded/agent/bin/aks-flex-node reset; fi'
   fi
+  remote_exec "${vm_ip}" "sudo install -d -m 0755 '${config_dir}' && sudo tee '${config_dir}/10-e2e.conf' >/dev/null" <<'YAML'
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+imageGCLowThresholdPercent: 75
+YAML
   for mode in none container; do
     log_section "Worker isolation: ${mode}"
-    node_join_token "" "${mode}"
+    worker_config_dir=""
+    if [[ "${mode}" == none ]]; then
+      worker_config_dir="${config_dir}"
+    fi
+    node_join_token "" "${mode}" "${worker_config_dir}"
     _isolation_wait_runtime "${vm_ip}" "${mode}"
     validate_node_joined "${vm_name}"
     validate_node_ip "${vm_name}" "$(state_get token_vm_private_ip)"
+    validate_kubelet_extra_configuration "${vm_name}" "${vm_ip}" \
+      serializeImagePulls=false maxParallelImagePulls=4 \
+      imageGCHighThresholdPercent=85 logging.verbosity=2 logging.format=text
+    if [[ "${mode}" == none ]]; then
+      _isolation_validate_kubelet_config_dir "${vm_name}" "${vm_ip}"
+    fi
     smoke_test "${vm_name}" "${mode}-join"
     _isolation_reapply_and_restart "${vm_ip}" "${vm_name}" "${mode}" pre-repave
     _isolation_host_reboot "${vm_ip}" "${vm_name}" "${mode}"
     _host_soft_reboot "${vm_ip}" "${vm_name}" "${mode}" "${mode}"
     _isolation_repave "${vm_ip}" "${vm_name}" "${mode}"
     _isolation_reapply_and_restart "${vm_ip}" "${vm_name}" "${mode}" post-repave
+    validate_kubelet_extra_configuration "${vm_name}" "${vm_ip}" \
+      serializeImagePulls=false maxParallelImagePulls=4 \
+      imageGCHighThresholdPercent=85 logging.verbosity=2 logging.format=text
     node_unjoin_token
     _isolation_assert_clean "${vm_ip}" "${mode}"
     validate_node_absent "${vm_name}"
-    node_join_token "" "${mode}"
+    node_join_token "" "${mode}" "${worker_config_dir}"
     _isolation_wait_runtime "${vm_ip}" "${mode}"
     validate_node_joined "${vm_name}"
+    validate_kubelet_extra_configuration "${vm_name}" "${vm_ip}" \
+      serializeImagePulls=false maxParallelImagePulls=4 \
+      imageGCHighThresholdPercent=85 logging.verbosity=2 logging.format=text
     smoke_test "${vm_name}" "${mode}-rejoin"
     node_unjoin_token
     _isolation_assert_clean "${vm_ip}" "${mode}"
     validate_node_absent "${vm_name}"
   done
   # Preserve the normal runner's final nspawn deployment for log collection.
-  node_join_token
+  node_join_token "" nspawn "${config_dir}"
+  _isolation_wait_runtime "${vm_ip}" nspawn
   validate_node_joined "${vm_name}"
+  validate_kubelet_extra_configuration "${vm_name}" "${vm_ip}" \
+    serializeImagePulls=false maxParallelImagePulls=4 \
+    imageGCHighThresholdPercent=85 logging.verbosity=2 logging.format=text
+  _isolation_validate_kubelet_config_dir "${vm_name}" "${vm_ip}"
 }

@@ -68,6 +68,7 @@ func ToAgentConfig(cfg *Config, machineName string) *agentconfig.AgentConfig {
 		},
 		Kubelet: agentconfig.AgentKubeletConfig{
 			ApiServer:          cfg.APIServerURL(),
+			ConfigDir:          cfg.Node.Kubelet.ConfigDir,
 			NodeIP:             cfg.Node.Kubelet.NodeIP,
 			Labels:             kubeletNodeLabels(cfg),
 			RegisterWithTaints: cfg.Node.Taints,
@@ -191,7 +192,7 @@ func kubeletConfiguration(cfg *Config) map[string]any {
 	}
 
 	serverTLSBootstrap := cfg.Node.Kubelet.ServerTLSBootstrap
-	return map[string]any{
+	configuration := map[string]any{
 		"maxPods":                     maxPods,
 		"systemReserved":              systemReservedOrDefault(cfg),
 		"kubeReserved":                kubeReservedOrDefault(cfg, maxPods),
@@ -201,6 +202,35 @@ func kubeletConfiguration(cfg *Config) map[string]any {
 		"logging": map[string]any{
 			"verbosity": cfg.Node.Kubelet.Verbosity,
 		},
+	}
+	if cfg.Node.Kubelet.ExperimentalSettings == nil {
+		return configuration
+	}
+
+	// The SDK's JSON-shaped clone keeps the overlay independent of the loaded config.
+	extra := (&agentconfig.AgentConfig{Kubelet: agentconfig.AgentKubeletConfig{
+		Configuration: cfg.Node.Kubelet.ExperimentalSettings,
+	}}).DeepCopy().Kubelet.Configuration
+	mergeKubeletConfiguration(extra, configuration)
+	return extra
+}
+
+// Typed fields take precedence, while untyped sibling fields survive nested merges.
+func mergeKubeletConfiguration(extra, typed map[string]any) {
+	for key, value := range typed {
+		if nested, ok := extra[key].(map[string]any); ok {
+			switch fields := value.(type) {
+			case map[string]any:
+				mergeKubeletConfiguration(nested, fields)
+				value = nested
+			case map[string]string:
+				for name, reservation := range fields {
+					nested[name] = reservation
+				}
+				value = nested
+			}
+		}
+		extra[key] = value
 	}
 }
 

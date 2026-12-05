@@ -295,6 +295,13 @@ func (cfg *Config) BootstrapDisconnectToleranceEnabled() bool {
 
 // KubeletConfig holds kubelet-specific configuration settings.
 type KubeletConfig struct {
+	// ExperimentalSettings passes through additional KubeletConfiguration fields.
+	// Supported keys and value types depend on the configured Kubernetes version.
+	ExperimentalSettings map[string]any `json:"experimentalSettings,omitempty"`
+
+	// ConfigDir is the path in the worker to drop-ins kubelet loads after the generated configuration.
+	ConfigDir string `json:"configDir,omitempty"`
+
 	Verbosity            int               `json:"verbosity"`
 	ImageGCHighThreshold int               `json:"imageGCHighThreshold"`
 	ImageGCLowThreshold  int               `json:"imageGCLowThreshold"`
@@ -1151,7 +1158,9 @@ func (c *KubeletConfig) validate() error {
 	}
 
 	kubelet := agentconfig.AgentKubeletConfig{
+		ConfigDir:      c.ConfigDir,
 		KubeconfigData: []byte(c.KubeconfigData),
+		Configuration:  maps.Clone(c.ExperimentalSettings),
 	}
 	if c.ImageCredentialProvider != nil {
 		kubelet.ImageCredentialProvider = &agentconfig.ImageCredentialProvider{
