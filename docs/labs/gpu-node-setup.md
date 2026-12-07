@@ -78,7 +78,7 @@ After the Flex node is `Ready`, **you must install the cluster GPU stack yoursel
 - **GPU Feature Discovery (GFD)** — labels nodes with GPU product, driver, and count.
 - **NVIDIA DRA Driver** — optional, only if your workloads use Dynamic Resource Allocation.
 
-AKS Flex Node already installs the NVIDIA container toolkit inside the nspawn worker. The following command installs a new GPU Operator release with driver and toolkit management disabled. If the cluster already has a GPU stack, review its configuration with its owner instead of installing a second stack or changing a shared release:
+Install GPU Operator with driver and toolkit management disabled. If the cluster already has a GPU stack, review its configuration with its owner instead of installing a second stack or changing a shared release:
 
 ```bash
 GPU_OPERATOR_VERSION="v26.7.1"
@@ -285,6 +285,7 @@ The Flex Node became `Ready`, GPU Feature Discovery labeled the node as `NVIDIA-
 | --- | --- |
 | Node not `Ready` | `kubectl describe node`, kubelet logs in the nspawn worker, API-server reachability, and bootstrap credentials. |
 | Node `Ready`, no GPU labels | GPU Operator and GFD installed? Did bootstrap complete NVIDIA setup? Does `nvidia-smi` work on the host? |
+| Bootstrap fails because `nvidia-ctk` is missing inside the nspawn worker (exit `203`) | Check the nspawn rootfs image. The standard `agent-ubuntu2404` image lacks `nvidia-ctk`; use `agent-ubuntu2404-nvidia` instead. For offline bootstrap, [stage the NVIDIA image](aks-public-cluster-offline-bootstrap.md#stage-the-rootfs-image-as-a-local-oci-layout) and select it with `--bootstrap-oci-image`. |
 | GPU Operator toolkit validation can't find `nvidia-smi` | Keep `toolkit.enabled=false` and set its validator's `NVIDIA_VISIBLE_DEVICES` to the CDI-qualified value `nvidia.com/gpu=all`. |
 | GPU Operator complains about the driver | `driver.enabled` should be `false`. Fix the host image rather than asking GPU Operator to replace its driver. |
 | Pods pending for GPU | Workload uses DRA but DRA driver isn't installed, or uses legacy `nvidia.com/gpu` but cluster is DRA-only. Match request style to install. |
