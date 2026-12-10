@@ -60,7 +60,7 @@ func (t *ensureMachineTask) ensure(ctx context.Context) error {
 	}
 
 	if remoteMachine != nil && remoteMachine.Goal.SKUName != "" {
-		if err := validateRequestedSKU(remoteMachine.Goal.SKUName, t.goal.SKUName); err != nil {
+		if err := validateInputSKU(remoteMachine.Goal.SKUName, t.goal.SKUName); err != nil {
 			return t.handleError("update machine", err)
 		}
 	}
@@ -120,9 +120,9 @@ func (t *ensureMachineTask) fetchRemoteMachine(ctx context.Context) (*Machine, e
 	return machine, nil
 }
 
-func validateRequestedSKU(actual, requested string) error {
-	if requested != "" && actual != requested {
-		return fmt.Errorf("AKS machine vmSize %q does not match local requested skuName %q", actual, requested)
+func validateInputSKU(actual, input string) error {
+	if input != "" && actual != input {
+		return fmt.Errorf("AKS machine vmSize %q does not match input node.skuName %q", actual, input)
 	}
 	return nil
 }
@@ -138,7 +138,7 @@ func validateMachineForGoal(machine *Machine, goal GoalState) error {
 			goal.KubernetesVersion,
 		)
 	}
-	return validateRequestedSKU(machine.Goal.SKUName, goal.SKUName)
+	return validateInputSKU(machine.Goal.SKUName, goal.SKUName)
 }
 
 func (t *ensureMachineTask) handleError(operation string, err error) error {
