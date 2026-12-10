@@ -103,7 +103,7 @@ func runStart(ctx context.Context, cfg *config.Config) error {
 	}
 	start := time.Now()
 	var machines aksmachine.MachineClient
-	if !reapply {
+	if !reapply || cfg.Node.SKUName != "" {
 		plugin, err := agentdeployment.CredentialPlugin()
 		if err != nil {
 			return fmt.Errorf("create AKS machine client: %w", err)
@@ -181,7 +181,7 @@ func selectBootstrap(cfg *config.Config, applied *daemon.State) (*daemon.State, 
 func registerBootstrap(ctx context.Context, log *slog.Logger, cfg *config.Config, machines aksmachine.MachineClient, goal *aksmachine.GoalState, state *daemon.State, reapply bool) error {
 	if reapply {
 		// The caller's bootstrap goal is not authoritative for an installed worker.
-		return nil
+		return aksmachine.EnsureMachineSKU(machines, cfg, log).Do(ctx)
 	}
 	required := cfg.Agent.RequireMachineRegistration != nil && *cfg.Agent.RequireMachineRegistration
 	if err := phases.ExecuteTask(ctx, log, aksmachine.EnsureMachine(machines, goal, required, log)); err != nil {

@@ -784,6 +784,7 @@ func TestLoadConfig(t *testing.T) {
 						"logLevel": "debug"
 					},
 					"node": {
+						"skuName": " Edge-SKU.1 ",
 						"kubelet": {
 							"clusterFQDN": "test-cluster-abc123.hcp.eastus.azmk8s.io",
 							"caCertData": "LS0tLS1CRUdJTi1DRVJUSUZJQ0FURS0tLS0tCk1JSUREekNDQWZlZ0F3SUJBZ0lSQU1kbzBZa0R"
@@ -844,6 +845,9 @@ func TestLoadConfig(t *testing.T) {
 				}
 				if config.Azure.TargetAgentPoolName != "flexnode-edge" {
 					t.Errorf("Expected target agent pool name 'flexnode-edge', got %s", config.Azure.TargetAgentPoolName)
+				}
+				if config.Node.SKUName != " Edge-SKU.1 " {
+					t.Errorf("node.skuName = %q, want the exact configured string", config.Node.SKUName)
 				}
 			}
 		})

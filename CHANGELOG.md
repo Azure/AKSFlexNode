@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Add optional `node.skuName` to report the host SKU as the AKS Machine's `hardware.vmSize`. Restarting the agent can fill a missing SKU without changing Kubernetes settings or replacing a previously registered SKU.
 - Support untyped, Kubernetes-version-dependent `node.kubelet.experimentalSettings` fields, including image-pull concurrency settings, while retaining precedence for existing typed settings ([#483](https://github.com/Azure/AKSFlexNode/issues/483)).
 - Add `node.kubelet.configDir` to load kubelet configuration drop-ins from an absolute path inside the worker. Kubelet applies these files after the generated configuration, so they can override its values ([#484](https://github.com/Azure/AKSFlexNode/pull/484)).
 - Support Unbounded managed ACR authentication on Flex workers. The agent runs Unbounded's registry-auth reconciler, which configures the stock ACR kubelet credential provider when the Unbounded operator publishes a managed policy, restarts the kubelet at the node's turn in a fleet-wide restart window, and reports the result in labels on the node. Registry-auth passes never overlap repaves or machine operations, and a worker start or restart triggers one at once, so the provider is back within seconds of a repave or NodeReboot. It needs no Unbounded Machine; Unbounded grants the `aks-flex-node-daemons` group read access to the published policy, and clusters without Unbounded are unaffected ([#493](https://github.com/Azure/AKSFlexNode/pull/493)).

@@ -147,6 +147,11 @@ func (f *fakeMachineClient) Create(context.Context, aksmachine.GoalState) (*aksm
 	return f.machine, nil
 }
 
+func (f *fakeMachineClient) BackfillSKU(_ context.Context, skuName, _ string) (*aksmachine.Machine, error) {
+	f.machine.Goal.SKUName = skuName
+	return f.machine, nil
+}
+
 func (f *fakeMachineClient) Get(context.Context) (*aksmachine.Machine, error) {
 	if f.notFound {
 		return nil, &aksmachine.NotFoundError{Resource: "machine"}

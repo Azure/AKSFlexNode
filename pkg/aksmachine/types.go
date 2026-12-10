@@ -16,6 +16,7 @@ import (
 type GoalState struct {
 	KubernetesVersion          string            `json:"kubernetesVersion,omitempty"`
 	SettingsVersion            string            `json:"settingsVersion,omitempty"`
+	SKUName                    string            `json:"skuName,omitempty"`
 	MaxPods                    int               `json:"maxPods,omitempty"`
 	NodeLabels                 map[string]string `json:"nodeLabels,omitempty"`
 	NodeTaints                 []string          `json:"nodeTaints,omitempty"`
@@ -52,6 +53,7 @@ func (g GoalState) validate() error {
 func GoalStateFromConfig(cfg *config.Config) (GoalState, error) {
 	goal := GoalState{
 		KubernetesVersion: cfg.Components.Kubernetes,
+		SKUName:           cfg.Node.SKUName,
 		MaxPods:           cfg.Node.MaxPods,
 		NodeLabels:        maps.Clone(cfg.Node.Labels),
 		NodeTaints:        slices.Clone(cfg.Node.Taints),
@@ -112,6 +114,8 @@ func (m *Machine) Validate() error {
 // implementations of this interface.
 type MachineClient interface {
 	Create(ctx context.Context, desired GoalState) (*Machine, error)
+	// BackfillSKU writes only hardware.vmSize, conditional on the observed Machine version.
+	BackfillSKU(ctx context.Context, skuName, settingsVersion string) (*Machine, error)
 	Get(ctx context.Context) (*Machine, error)
 	PatchStatus(ctx context.Context, status Status) error
 }

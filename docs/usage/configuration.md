@@ -248,9 +248,14 @@ repave, and `Preferred` validates the profile without enabling the service.
 | Name | Type | Description | Sample Value |
 |------|------|-------------|--------------|
 | `node.maxPods` | integer | Maximum pods registered for the node. | `110` |
+| `node.skuName` | string | Optional host SKU, sent unchanged as the AKS Machine's `properties.hardware.vmSize`. Omit it or use `""` to leave the SKU alone. | `"Edge-GPU-8"` |
 | `node.labels` | object | Labels applied during node registration. | `{ "workload": "edge" }` |
 | `node.taints` | string array | Taints applied during node registration. | `["dedicated=edge:NoSchedule"]` |
 | `node.kubelet` | object | Kubelet-specific settings. | `{}` |
+
+Set `node.skuName` only after the AKS resource provider supports `hardware.vmSize` for FlexNodes. Older providers reject the Machine PUT. The SKU describes the host; it does not resize it.
+
+On an installed host, rerunning `aks-flex-node start` with the updated config or restarting the daemon with that config fills a missing SKU without changing the Machine's Kubernetes settings. Once set, a different SKU is a registration error: if `agent.requireMachineRegistration` is `true`, startup fails; otherwise the agent logs a warning and continues. With a read-only in-cluster endpoint, set the same SKU on the pre-created Machine.
 
 ## Kubelet
 

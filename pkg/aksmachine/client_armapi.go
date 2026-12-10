@@ -63,10 +63,16 @@ func (c *armMachineClient) Create(ctx context.Context, desired GoalState) (*Mach
 	if err := desired.validate(); err != nil {
 		return nil, fmt.Errorf("validate goal state: %w", err)
 	}
+	return c.put(ctx, desired, nil)
+}
+
+func (c *armMachineClient) BackfillSKU(ctx context.Context, skuName, settingsVersion string) (*Machine, error) {
+	return c.put(ctx, GoalState{SKUName: skuName}, &settingsVersion)
+}
+
+func (c *armMachineClient) put(ctx context.Context, desired GoalState, ifMatch *string) (*Machine, error) {
 	params := armcontainerservice.Machine{
-		Properties: &armcontainerservice.MachineProperties{
-			Kubernetes: buildK8sProfile(desired),
-		},
+		Properties: buildMachineProperties(desired),
 	}
 	agentPoolID := c.machineID.Parent
 	clusterID := agentPoolID.Parent
@@ -78,7 +84,7 @@ func (c *armMachineClient) Create(ctx context.Context, desired GoalState) (*Mach
 		agentPoolID.Name,
 		c.machineID.Name,
 		params,
-		nil,
+		&armcontainerservice.MachinesClientBeginCreateOrUpdateOptions{IfMatch: ifMatch},
 	)
 	if err != nil {
 		return nil, fmt.Errorf("begin create machine %q: %w", c.machineID.Name, err)
@@ -91,7 +97,7 @@ func (c *armMachineClient) Create(ctx context.Context, desired GoalState) (*Mach
 		return nil, err
 	}
 	result := machineFromARM(resp.Machine, c.machineID.String(), c.machineID.Name)
-	if err := result.Validate(); err != nil {
+	if err := validateMachineForGoal(result, desired); err != nil {
 		return nil, fmt.Errorf("validate create machine response: %w", err)
 	}
 	return result, nil
@@ -282,6 +288,19 @@ func buildK8sProfile(goal GoalState) *armcontainerservice.MachineKubernetesProfi
 	return p
 }
 
+func buildMachineProperties(goal GoalState) *armcontainerservice.MachineProperties {
+	properties := &armcontainerservice.MachineProperties{}
+	// SKU-only updates must omit Kubernetes entirely: a serialized profile would
+	// replay stale settings or turn absent fields such as maxPods into zeroes.
+	if goal.KubernetesVersion != "" {
+		properties.Kubernetes = buildK8sProfile(goal)
+	}
+	if goal.SKUName != "" {
+		properties.Hardware = &armcontainerservice.MachineHardwareProfile{VMSize: &goal.SKUName}
+	}
+	return properties
+}
+
 func stringPointerMap(values map[string]string) map[string]*string {
 	if values == nil {
 		return nil
@@ -329,6 +348,9 @@ func machineFromARM(machine armcontainerservice.Machine, defaultID, defaultName 
 	}
 
 	properties := machine.Properties
+	if properties.Hardware != nil && properties.Hardware.VMSize != nil {
+		result.Goal.SKUName = *properties.Hardware.VMSize
+	}
 	if properties.Kubernetes != nil {
 		kubernetes := properties.Kubernetes
 		if kubernetes.OrchestratorVersion != nil {

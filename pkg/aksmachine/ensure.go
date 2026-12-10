@@ -6,14 +6,16 @@ import (
 	"fmt"
 	"log/slog"
 
+	"github.com/Azure/AKSFlexNode/pkg/config"
 	"github.com/Azure/unbounded/pkg/agent/phases"
 )
 
 type ensureMachineTask struct {
-	machines MachineClient
-	goal     *GoalState
-	logger   *slog.Logger
-	require  bool
+	machines     MachineClient
+	goal         *GoalState
+	logger       *slog.Logger
+	require      bool
+	metadataOnly bool
 }
 
 // EnsureMachine returns a task that ensures this machine is registered in AKS.
@@ -25,29 +27,62 @@ func EnsureMachine(machines MachineClient, goal *GoalState, require bool, logger
 	return &ensureMachineTask{machines: machines, goal: goal, require: require, logger: logger}
 }
 
+// EnsureMachineSKU backfills an installed host's SKU without recreating a
+// deleted Machine, replaying bootstrap settings, or advancing applied state.
+func EnsureMachineSKU(machines MachineClient, cfg *config.Config, logger *slog.Logger) phases.Task {
+	return &ensureMachineTask{
+		machines:     machines,
+		goal:         &GoalState{SKUName: cfg.Node.SKUName},
+		logger:       logger,
+		require:      cfg.Agent.RequireMachineRegistration != nil && *cfg.Agent.RequireMachineRegistration,
+		metadataOnly: true,
+	}
+}
+
 func (t *ensureMachineTask) Name() string { return "ensure-machine" }
 
 func (t *ensureMachineTask) Do(ctx context.Context) error {
+	if t.metadataOnly && t.goal.SKUName == "" {
+		return nil
+	}
 	remoteMachine, err := t.fetchRemoteMachine(ctx)
 	if err != nil {
 		return t.handleError("get machine", err)
 	}
 
-	switch {
-	case remoteMachine == nil:
-		remoteMachine, err = t.createRemoteMachineFromGoal(ctx)
-		if err != nil {
-			return t.handleError("create machine", err)
-		}
-	case machineGoalHasDrift(remoteMachine.Goal, *t.goal):
-		remoteMachine, err = t.updateRemoteMachineFromGoal(ctx, remoteMachine)
-		if err != nil {
+	if remoteMachine != nil && remoteMachine.Goal.SKUName != "" {
+		if err := validateRequestedSKU(remoteMachine.Goal.SKUName, t.goal.SKUName); err != nil {
 			return t.handleError("update machine", err)
 		}
+	}
+
+	operation := "update machine"
+	switch {
+	case remoteMachine == nil && t.metadataOnly:
+		t.logger.Info("machine not found, skipping SKU backfill")
+		return nil
+	case remoteMachine == nil:
+		operation = "create machine"
+		remoteMachine, err = t.machines.Create(ctx, *t.goal)
+	case !t.metadataOnly && remoteMachine.Goal.KubernetesVersion != t.goal.KubernetesVersion:
+		t.logger.Info("updating registered machine from local bootstrap config",
+			"remoteKubernetesVersion", remoteMachine.Goal.KubernetesVersion, "localKubernetesVersion", t.goal.KubernetesVersion)
+		remoteMachine, err = t.machines.Create(ctx, *t.goal)
+	case t.goal.SKUName != "" && remoteMachine.Goal.SKUName == "":
+		t.logger.Info("backfilling machine vmSize", "skuName", t.goal.SKUName)
+		remoteMachine, err = t.machines.BackfillSKU(ctx, t.goal.SKUName, remoteMachine.Goal.SettingsVersion)
 	default:
 		t.logger.Info("machine already registered, skipping")
 	}
-	t.applyGoalStateWithRemoteMachineSettingsVersion(remoteMachine)
+	if err != nil {
+		return t.handleError(operation, err)
+	}
+	if err := validateMachineForGoal(remoteMachine, *t.goal); err != nil {
+		return t.handleError(operation, err)
+	}
+	if !t.metadataOnly {
+		t.goal.SettingsVersion = remoteMachine.Goal.SettingsVersion
+	}
 	return nil
 }
 
@@ -66,53 +101,25 @@ func (t *ensureMachineTask) fetchRemoteMachine(ctx context.Context) (*Machine, e
 	return machine, nil
 }
 
-func (t *ensureMachineTask) createRemoteMachineFromGoal(ctx context.Context) (*Machine, error) {
-	machine, err := t.machines.Create(ctx, *t.goal)
-	if err != nil {
-		return nil, err
+func validateRequestedSKU(actual, requested string) error {
+	if requested != "" && actual != requested {
+		return fmt.Errorf("AKS machine vmSize %q does not match local requested skuName %q", actual, requested)
 	}
-	if err := validateMachineForGoal(machine, *t.goal); err != nil {
-		return nil, err
-	}
-	return machine, nil
-}
-
-func (t *ensureMachineTask) updateRemoteMachineFromGoal(ctx context.Context, current *Machine) (*Machine, error) {
-	t.logger.Info(
-		"updating registered machine from local bootstrap config",
-		"remoteKubernetesVersion", current.Goal.KubernetesVersion,
-		"localKubernetesVersion", t.goal.KubernetesVersion,
-	)
-	machine, err := t.machines.Create(ctx, *t.goal)
-	if err != nil {
-		return nil, err
-	}
-	if err := validateMachineForGoal(machine, *t.goal); err != nil {
-		return nil, err
-	}
-	return machine, nil
-}
-
-func (t *ensureMachineTask) applyGoalStateWithRemoteMachineSettingsVersion(machine *Machine) {
-	t.goal.SettingsVersion = machine.Goal.SettingsVersion
-}
-
-func machineGoalHasDrift(remote, desired GoalState) bool {
-	return remote.KubernetesVersion != desired.KubernetesVersion
+	return nil
 }
 
 func validateMachineForGoal(machine *Machine, goal GoalState) error {
 	if err := machine.Validate(); err != nil {
 		return fmt.Errorf("AKS returned an invalid machine: %w", err)
 	}
-	if machine.Goal.KubernetesVersion != goal.KubernetesVersion {
+	if goal.KubernetesVersion != "" && machine.Goal.KubernetesVersion != goal.KubernetesVersion {
 		return fmt.Errorf(
 			"AKS machine Kubernetes version %q does not match local bootstrap version %q",
 			machine.Goal.KubernetesVersion,
 			goal.KubernetesVersion,
 		)
 	}
-	return nil
+	return validateRequestedSKU(machine.Goal.SKUName, goal.SKUName)
 }
 
 func (t *ensureMachineTask) handleError(operation string, err error) error {

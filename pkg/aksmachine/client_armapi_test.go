@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"math"
 	"net/http"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -198,6 +200,72 @@ func TestARMMachineClientOptions(t *testing.T) {
 	}
 	if opts.Retry.StatusCodes != nil {
 		t.Fatalf("StatusCodes = %v, want nil to preserve Azure SDK transient status defaults", opts.Retry.StatusCodes)
+	}
+}
+
+func TestARMMachineSKURegistration(t *testing.T) {
+	t.Parallel()
+
+	const sku = " Edge-SKU.1 "
+	for _, tt := range []struct {
+		name       string
+		configured string
+		existing   bool
+	}{
+		{name: "create without hardware"},
+		{name: "create with exact SKU", configured: sku},
+		{name: "backfill hardware only", configured: sku, existing: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			exists, stored, puts := tt.existing, "", 0
+			client := newTestARMMachineClient(t, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Request: r}
+				switch r.Method {
+				case http.MethodGet:
+					if !exists {
+						resp.StatusCode = http.StatusNotFound
+						resp.Body = http.NoBody
+						return resp, nil
+					}
+				case http.MethodPut:
+					puts++
+					// The SDK's transport receives raw (lowercase) header keys.
+					if tt.existing && strings.Join(r.Header["if-match"], ",") != "etag-0" {
+						t.Errorf("backfill if-match = %q, want observed etag-0", r.Header["if-match"])
+					}
+					var body map[string]any
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						t.Fatal(err)
+					}
+					properties := map[string]any{}
+					if !tt.existing {
+						properties["kubernetes"] = map[string]any{"orchestratorVersion": "1.34.0", "maxPods": float64(30)}
+					}
+					if tt.configured != "" {
+						properties["hardware"] = map[string]any{"vmSize": tt.configured}
+					}
+					if !reflect.DeepEqual(body, map[string]any{"properties": properties}) {
+						t.Errorf("PUT = %#v, want only properties %#v", body, properties)
+					}
+					exists, stored = true, tt.configured
+				default:
+					t.Fatalf("unexpected request %s", r.Method)
+				}
+				resp.Body = io.NopCloser(strings.NewReader(fmt.Sprintf(`{"properties":{"provisioningState":"Succeeded","eTag":"etag-%d","hardware":{"vmSize":%q},"kubernetes":{"orchestratorVersion":"1.34.0","maxPods":110,"nodeLabels":{"remote":"keep"}}}}`, puts, stored)))
+				return resp, nil
+			}))
+
+			for i := 0; i < 2; i++ {
+				goal := GoalState{KubernetesVersion: "1.34.0", SKUName: tt.configured, MaxPods: 30}
+				if err := EnsureMachine(client, &goal, true, slog.Default()).Do(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if puts != 1 || goal.SettingsVersion != "etag-1" || goal.MaxPods != 30 {
+					t.Fatalf("registration %d: puts=%d goal=%#v", i+1, puts, goal)
+				}
+			}
+		})
 	}
 }
 
