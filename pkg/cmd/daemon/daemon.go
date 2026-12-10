@@ -2,13 +2,16 @@ package daemon
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/Azure/AKSFlexNode/pkg/cmd/version"
 	"github.com/Azure/AKSFlexNode/pkg/config"
 	"github.com/Azure/AKSFlexNode/pkg/daemon"
 	"github.com/Azure/AKSFlexNode/pkg/internal/agentdeployment"
 	"github.com/Azure/AKSFlexNode/pkg/logger"
+	agentdaemon "github.com/Azure/unbounded/pkg/agent/daemon"
 )
 
 // NewCommands returns all daemon runtime and internal lifecycle commands.
@@ -38,7 +41,10 @@ func newCommand() *cobra.Command {
 			}
 			logger := logger.CreateLogger(cfg.Agent.LogLevel, cfg.Agent.LogDir)
 
-			return daemon.Run(cmd.Context(), cfg, logger)
+			return daemon.Run(cmd.Context(), cfg, logger, agentdaemon.NodeFactsOptions{
+				AgentVersion:   "aks-flex-node/" + version.Version,
+				ReportInterval: time.Minute,
+			})
 		},
 	}
 	cmd.Flags().StringVar(&configPath, "config", "", "Path to configuration JSON file (required)")

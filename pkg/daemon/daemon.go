@@ -31,7 +31,7 @@ const (
 )
 
 // Run starts the machine-driven daemon loop.
-func Run(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
+func Run(ctx context.Context, cfg *config.Config, log *slog.Logger, nodeFacts daemon.NodeFactsOptions) error {
 	// controller-runtime intentionally emits a warning and drops its internal
 	// logs unless the process explicitly configures its global logger.
 	ctrl.SetLogger(logr.FromSlogHandler(log.Handler()))
@@ -170,6 +170,9 @@ func Run(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 		gatedRepaveReconciler{delegate: repaves, gate: gate},
 	); err != nil {
 		return fmt.Errorf("setup daemon controller: %w", err)
+	}
+	if err := daemon.SetupNodeFacts(mgr, log, nodeName, nodeFacts); err != nil {
+		return fmt.Errorf("setup Node facts: %w", err)
 	}
 
 	go func() {
