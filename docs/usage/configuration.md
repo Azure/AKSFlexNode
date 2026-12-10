@@ -255,6 +255,8 @@ repave, and `Preferred` validates the profile without enabling the service.
 
 Set `node.skuName` only after the AKS resource provider supports `hardware.vmSize` for FlexNodes. Older providers reject the Machine PUT. The SKU describes the host; it does not resize it.
 
+Use a JSON string. Neither the agent nor the FlexNode API requires a naming pattern, a SKU-specific length limit, or a match in the Azure VM size catalog. Only omission or the empty string (`""`) leaves the SKU unset on a new Machine. Case and whitespace matter: `"Edge-GPU-8"`, `"edge-gpu-8"`, and `"Edge-GPU-8 "` are different values, and even a whitespace-only string counts as a SKU.
+
 On an installed host, rerunning `aks-flex-node start` with the updated config or restarting the daemon with that config fills a missing SKU without changing the Machine's Kubernetes settings. Once set, a different SKU is a registration error: if `agent.requireMachineRegistration` is `true`, startup fails; otherwise the agent logs a warning and continues. With a read-only in-cluster endpoint, set the same SKU on the pre-created Machine.
 
 ## Kubelet
