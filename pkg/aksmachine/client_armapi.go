@@ -63,20 +63,21 @@ func (c *armMachineClient) Create(ctx context.Context, desired GoalState) (*Mach
 	if err := desired.validate(); err != nil {
 		return nil, fmt.Errorf("validate goal state: %w", err)
 	}
-	return c.put(ctx, desired, nil)
+	return c.put(ctx, desired)
 }
 
 func (c *armMachineClient) EnsureSKU(ctx context.Context, skuName, settingsVersion string) (*Machine, error) {
-	return c.put(ctx, GoalState{SKUName: skuName}, &settingsVersion)
+	return c.put(ctx, GoalState{SKUName: skuName, SettingsVersion: settingsVersion})
 }
 
-func (c *armMachineClient) put(ctx context.Context, desired GoalState, ifMatch *string) (*Machine, error) {
+func (c *armMachineClient) put(ctx context.Context, desired GoalState) (*Machine, error) {
 	params := armcontainerservice.Machine{
 		Properties: buildMachineProperties(desired),
 	}
 	agentPoolID := c.machineID.Parent
 	clusterID := agentPoolID.Parent
 	c.logger.Info("creating or updating AKS machine", "machine", c.machineID.Name, "pool", agentPoolID.Name)
+	ifMatch, ifNoneMatch := desired.skuWriteConditions()
 	poller, err := c.client.BeginCreateOrUpdate(
 		ctx,
 		c.machineID.ResourceGroupName,
@@ -84,7 +85,7 @@ func (c *armMachineClient) put(ctx context.Context, desired GoalState, ifMatch *
 		agentPoolID.Name,
 		c.machineID.Name,
 		params,
-		&armcontainerservice.MachinesClientBeginCreateOrUpdateOptions{IfMatch: ifMatch},
+		&armcontainerservice.MachinesClientBeginCreateOrUpdateOptions{IfMatch: ifMatch, IfNoneMatch: ifNoneMatch},
 	)
 	if err != nil {
 		return nil, fmt.Errorf("begin create machine %q: %w", c.machineID.Name, err)

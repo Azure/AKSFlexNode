@@ -63,11 +63,15 @@ func (t *ensureMachineTask) Do(ctx context.Context) error {
 		return nil
 	case remoteMachine == nil:
 		operation = "create machine"
-		remoteMachine, err = t.machines.Create(ctx, *t.goal)
+		desired := *t.goal
+		desired.SettingsVersion = ""
+		remoteMachine, err = t.machines.Create(ctx, desired)
 	case !t.metadataOnly && remoteMachine.Goal.KubernetesVersion != t.goal.KubernetesVersion:
 		t.logger.Info("updating registered machine from local bootstrap config",
 			"remoteKubernetesVersion", remoteMachine.Goal.KubernetesVersion, "localKubernetesVersion", t.goal.KubernetesVersion)
-		remoteMachine, err = t.machines.Create(ctx, *t.goal)
+		desired := *t.goal
+		desired.SettingsVersion = remoteMachine.Goal.SettingsVersion
+		remoteMachine, err = t.machines.Create(ctx, desired)
 	case t.goal.SKUName != "" && remoteMachine.Goal.SKUName == "":
 		t.logger.Info("ensuring machine vmSize", "skuName", t.goal.SKUName)
 		remoteMachine, err = t.machines.EnsureSKU(ctx, t.goal.SKUName, remoteMachine.Goal.SettingsVersion)

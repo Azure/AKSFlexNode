@@ -29,6 +29,19 @@ type KubeletConfig struct {
 	ImageGCLowThreshold  int `json:"imageGCLowThreshold,omitempty"`
 }
 
+// A registration carrying a SKU must still match the Machine (or absence)
+// observed by the preceding GET. Leave legacy SKU-less registration unchanged.
+func (g GoalState) skuWriteConditions() (ifMatch, ifNoneMatch *string) {
+	if g.SKUName == "" {
+		return nil, nil
+	}
+	if g.SettingsVersion != "" {
+		return &g.SettingsVersion, nil
+	}
+	anyVersion := "*"
+	return nil, &anyVersion
+}
+
 func (g GoalState) validate() error {
 	if g.KubernetesVersion == "" {
 		return fmt.Errorf("kubernetes version is empty")

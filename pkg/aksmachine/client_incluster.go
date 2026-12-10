@@ -117,14 +117,14 @@ func (c *clusterEndpointClient) Create(ctx context.Context, desired GoalState) (
 	if err := desired.validate(); err != nil {
 		return nil, fmt.Errorf("validate goal state: %w", err)
 	}
-	return c.put(ctx, desired, nil)
+	return c.put(ctx, desired)
 }
 
 func (c *clusterEndpointClient) EnsureSKU(ctx context.Context, skuName, settingsVersion string) (*Machine, error) {
-	return c.put(ctx, GoalState{SKUName: skuName}, &settingsVersion)
+	return c.put(ctx, GoalState{SKUName: skuName, SettingsVersion: settingsVersion})
 }
 
-func (c *clusterEndpointClient) put(ctx context.Context, desired GoalState, ifMatch *string) (*Machine, error) {
+func (c *clusterEndpointClient) put(ctx context.Context, desired GoalState) (*Machine, error) {
 	requestURL := c.machineURL(c.nodeName)
 	payload := armcontainerservice.Machine{
 		Properties: buildMachineProperties(desired),
@@ -139,8 +139,10 @@ func (c *clusterEndpointClient) put(ctx context.Context, desired GoalState, ifMa
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/json")
-	if ifMatch != nil {
+	if ifMatch, ifNoneMatch := desired.skuWriteConditions(); ifMatch != nil {
 		req.Header.Set("If-Match", *ifMatch)
+	} else if ifNoneMatch != nil {
+		req.Header.Set("If-None-Match", *ifNoneMatch)
 	}
 
 	resp, err := c.httpClient.Do(req)

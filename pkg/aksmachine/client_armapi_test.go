@@ -208,13 +208,15 @@ func TestARMMachineSKURegistration(t *testing.T) {
 
 	const sku = " Edge-SKU.1 "
 	for _, tt := range []struct {
-		name       string
-		configured string
-		existing   bool
+		name         string
+		configured   string
+		existing     bool
+		versionDrift bool
 	}{
 		{name: "create without hardware"},
 		{name: "create with exact SKU", configured: sku},
 		{name: "ensure missing SKU without Kubernetes settings", configured: sku, existing: true},
+		{name: "update version and SKU conditionally", configured: sku, existing: true, versionDrift: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -230,16 +232,19 @@ func TestARMMachineSKURegistration(t *testing.T) {
 					}
 				case http.MethodPut:
 					puts++
-					// The SDK's transport receives raw (lowercase) header keys.
-					if tt.existing && strings.Join(r.Header["if-match"], ",") != "etag-0" {
-						t.Errorf("SKU request if-match = %q, want observed etag-0", r.Header["if-match"])
+					headers := http.Header{}
+					for key, values := range r.Header {
+						headers[http.CanonicalHeaderKey(key)] = values
+					}
+					if tt.existing && headers.Get("If-Match") != "etag-0" || !tt.existing && tt.configured != "" && headers.Get("If-None-Match") != "*" {
+						t.Errorf("unexpected write preconditions: If-Match=%q If-None-Match=%q", headers.Get("If-Match"), headers.Get("If-None-Match"))
 					}
 					var body map[string]any
 					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 						t.Fatal(err)
 					}
 					properties := map[string]any{}
-					if !tt.existing {
+					if !tt.existing || tt.versionDrift {
 						properties["kubernetes"] = map[string]any{"orchestratorVersion": "1.34.0", "maxPods": float64(30)}
 					}
 					if tt.configured != "" {
@@ -252,7 +257,11 @@ func TestARMMachineSKURegistration(t *testing.T) {
 				default:
 					t.Fatalf("unexpected request %s", r.Method)
 				}
-				resp.Body = io.NopCloser(strings.NewReader(fmt.Sprintf(`{"properties":{"provisioningState":"Succeeded","eTag":"etag-%d","hardware":{"vmSize":%q},"kubernetes":{"orchestratorVersion":"1.34.0","maxPods":110,"nodeLabels":{"remote":"keep"}}}}`, puts, stored)))
+				version := "1.34.0"
+				if tt.versionDrift && puts == 0 {
+					version = "1.33.0"
+				}
+				resp.Body = io.NopCloser(strings.NewReader(fmt.Sprintf(`{"properties":{"provisioningState":"Succeeded","eTag":"etag-%d","hardware":{"vmSize":%q},"kubernetes":{"orchestratorVersion":%q,"maxPods":110,"nodeLabels":{"remote":"keep"}}}}`, puts, stored, version)))
 				return resp, nil
 			}))
 
