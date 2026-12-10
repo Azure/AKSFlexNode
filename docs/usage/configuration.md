@@ -257,7 +257,9 @@ Set `node.skuName` only after the AKS resource provider supports `hardware.vmSiz
 
 Use a JSON string. Neither the agent nor the FlexNode API requires a naming pattern, a SKU-specific length limit, or a match in the Azure VM size catalog. Only omission or the empty string (`""`) leaves the SKU unset on a new Machine. Case and whitespace matter: `"Edge-GPU-8"`, `"edge-gpu-8"`, and `"Edge-GPU-8 "` are different values, and even a whitespace-only string counts as a SKU.
 
-On an installed host, rerunning `aks-flex-node start` with the updated config or restarting the daemon with that config fills a missing SKU without changing the Machine's Kubernetes settings. Once set, a different SKU is a registration error: if `agent.requireMachineRegistration` is `true`, startup fails; otherwise the agent logs a warning and continues. With a read-only in-cluster endpoint, set the same SKU on the pre-created Machine.
+To set a missing SKU on an installed host in any isolation mode, update the daemon's config and restart `aks-flex-node-agent.service`. This changes only the Machine's SKU. In `none` and `container` modes, rerunning `aks-flex-node start` with the updated config also checks the SKU without replaying Kubernetes settings. **Do not rerun `start` just to set a SKU on an `nspawn` host:** it performs a full bootstrap and can replace a pending Kubernetes version with the locally configured version.
+
+Once set, a different SKU is a registration error: if `agent.requireMachineRegistration` is `true`, startup fails; otherwise the agent logs a warning and continues. With a read-only in-cluster endpoint, set the same SKU on the pre-created Machine.
 
 ## Kubelet
 
