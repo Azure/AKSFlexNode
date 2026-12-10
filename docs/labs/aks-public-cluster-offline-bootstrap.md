@@ -191,6 +191,8 @@ oras copy --to-oci-layout "$ROOTFS_IMAGE_UPSTREAM" "${ROOTFS_LAYOUT_DIR}:${ROOTF
 oras manifest fetch --oci-layout "${ROOTFS_LAYOUT_DIR}:${ROOTFS_TAG}" >/dev/null || exit 1
 ```
 
+For an [NVIDIA GPU host](gpu-node-setup.md), set `ROOTFS_IMAGE_UPSTREAM` to `ghcr.io/azure/agent-ubuntu2404-nvidia:${ROOTFS_TAG}` and `ROOTFS_LAYOUT_DIR` to `/opt/aks-flex-node/offline/images/agent-ubuntu2404-nvidia` before running `oras copy`.
+
 ### Pull The Bootstrap Artifact Bundle To Files
 
 ```bash
@@ -244,6 +246,7 @@ ROOTFS_IMAGE_LOCAL=127.0.0.1:15000/aks-flex/rootfs/agent-ubuntu2404:v20261031
 ARTIFACT_BUNDLE_LOCAL="127.0.0.1:15000/aks-flex/bootstrap-artifacts:${ARTIFACT_TAG}"
 
 # Omit these two copies when using filesystem bootstrap artifacts.
+# For NVIDIA GPU hosts, use agent-ubuntu2404-nvidia in both rootfs references.
 oras copy --to-plain-http "$ROOTFS_IMAGE_UPSTREAM" "$ROOTFS_IMAGE_LOCAL" || exit 1
 oras copy --to-plain-http "$ARTIFACT_BUNDLE_UPSTREAM" "$ARTIFACT_BUNDLE_LOCAL" || exit 1
 
@@ -398,6 +401,8 @@ bash /run/aks-flex-node-bootstrap/bootstrap.sh \
   --bootstrap-oci-image '127.0.0.1:15000/aks-flex/rootfs/agent-ubuntu2404:v20261031' \
   --bootstrap-offline-artifacts-source 'oci://127.0.0.1:15000/aks-flex/bootstrap-artifacts:v0.21.0-k8s-{{ .KubernetesVersion }}'
 ```
+
+For an NVIDIA GPU host, point `--bootstrap-oci-image` at the NVIDIA rootfs you staged: `oci-layout:///opt/aks-flex-node/offline/images/agent-ubuntu2404-nvidia:v20261031` for filesystem mode or `127.0.0.1:15000/aks-flex/rootfs/agent-ubuntu2404-nvidia:v20261031` for registry mode. The standard `agent-ubuntu2404` image lacks the `nvidia-ctk` binary needed inside the worker.
 
 Bootstrap retrieves pool data through ARM, performs preflight, ensures the Machine, provisions the worker, and starts the daemon. The Node can remain `NotReady` until its runtime mirror is configured below.
 
