@@ -16,6 +16,7 @@ type ensureMachineTask struct {
 	logger       *slog.Logger
 	require      bool
 	metadataOnly bool
+	record       func(SKUVersionChange) error
 }
 
 // EnsureMachine returns a task that ensures this machine is registered in AKS.
@@ -28,14 +29,15 @@ func EnsureMachine(machines MachineClient, goal *GoalState, require bool, logger
 }
 
 // EnsureMachineSKU ensures an existing Machine has the configured host SKU.
-// It does not recreate a deleted Machine, replay bootstrap settings, or advance applied state.
-func EnsureMachineSKU(machines MachineClient, cfg *config.Config, logger *slog.Logger) phases.Task {
+// It records a confirmed metadata-only write without claiming other settings were applied.
+func EnsureMachineSKU(machines MachineClient, cfg *config.Config, logger *slog.Logger, record func(SKUVersionChange) error) phases.Task {
 	return &ensureMachineTask{
 		machines:     machines,
 		goal:         &GoalState{SKUName: cfg.Node.SKUName},
 		logger:       logger,
 		require:      cfg.Agent.RequireMachineRegistration != nil && *cfg.Agent.RequireMachineRegistration,
 		metadataOnly: true,
+		record:       record,
 	}
 }
 
@@ -57,6 +59,7 @@ func (t *ensureMachineTask) Do(ctx context.Context) error {
 	}
 
 	operation := "update machine"
+	var previousVersion string
 	switch {
 	case remoteMachine == nil && t.metadataOnly:
 		t.logger.Info("machine not found, skipping SKU registration")
@@ -73,6 +76,7 @@ func (t *ensureMachineTask) Do(ctx context.Context) error {
 		desired.SettingsVersion = remoteMachine.Goal.SettingsVersion
 		remoteMachine, err = t.machines.Create(ctx, desired)
 	case t.goal.SKUName != "" && remoteMachine.Goal.SKUName == "":
+		previousVersion = remoteMachine.Goal.SettingsVersion
 		t.logger.Info("ensuring machine vmSize", "skuName", t.goal.SKUName)
 		remoteMachine, err = t.machines.EnsureSKU(ctx, t.goal.SKUName, remoteMachine.Goal.SettingsVersion)
 	default:
@@ -86,6 +90,10 @@ func (t *ensureMachineTask) Do(ctx context.Context) error {
 	}
 	if !t.metadataOnly {
 		t.goal.SettingsVersion = remoteMachine.Goal.SettingsVersion
+	} else if t.record != nil && previousVersion != "" && remoteMachine.skuWriteVersion != "" && remoteMachine.skuWriteVersion != previousVersion {
+		if err := t.record(SKUVersionChange{Before: previousVersion, After: remoteMachine.skuWriteVersion}); err != nil {
+			return fmt.Errorf("record SKU settings version: %w", err)
+		}
 	}
 	return nil
 }

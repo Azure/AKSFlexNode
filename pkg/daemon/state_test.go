@@ -53,6 +53,40 @@ func TestFileStateStoreLoadMissing(t *testing.T) {
 	}
 }
 
+func TestSKUWriteDoesNotTriggerRepaveOrHidePendingSettings(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name, applied, remote string
+		want                  decisionKind
+	}{
+		{"only SKU changed", "before", "after", decisionReportSucceeded},
+		{"already pending before SKU write", "older", "after", decisionApplyGoalState},
+		{"new goal after SKU write", "before", "later", decisionApplyGoalState},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			store, err := newFileStateStore(filepath.Join(t.TempDir(), "state.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Save(t.Context(), &State{AppliedSettingsVersion: tt.applied}); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.RecordSKUVersion(aksmachine.SKUVersionChange{Before: "before", After: "after"}); err != nil {
+				t.Fatal(err)
+			}
+			state, err := store.Load(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			remote := machineSnapshot{machine: &aksmachine.Machine{Goal: aksmachine.GoalState{SettingsVersion: tt.remote}}}
+			if got := decide(remote, nodeSnapshot{}, state); got.Kind != tt.want {
+				t.Fatalf("absent Node: got %s, want %s", got.Kind, tt.want)
+			}
+		})
+	}
+}
+
 func TestFileStateStoreChecksumMismatch(t *testing.T) {
 	t.Parallel()
 

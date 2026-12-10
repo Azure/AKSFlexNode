@@ -104,6 +104,15 @@ type Machine struct {
 	Name   string    `json:"name,omitempty"`
 	Goal   GoalState `json:"goal"`
 	Status Status    `json:"status"`
+	// Only the authoritative conditional PUT can attest to this version.
+	// A later poll or read-only endpoint can return unrelated pending settings.
+	skuWriteVersion string
+}
+
+// SKUVersionChange identifies two Machine versions separated only by a SKU write.
+type SKUVersionChange struct {
+	Before string `json:"before"`
+	After  string `json:"after"`
 }
 
 // Validate verifies that a Machine returned by AKS contains a goal suitable

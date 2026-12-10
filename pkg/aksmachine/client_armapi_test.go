@@ -278,6 +278,32 @@ func TestARMMachineSKURegistration(t *testing.T) {
 	}
 }
 
+func TestInstalledSKURecordsConditionalPUTVersion(t *testing.T) {
+	t.Parallel()
+	cfg := testARMConfig(testClusterResourceID, "flex-node-1", "1.34.0")
+	cfg.Node.SKUName = "Edge"
+	cfg.Agent.RequireMachineRegistration = ptr(true)
+	client := newTestARMMachineClient(t, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		version, sku := "before", ""
+		if r.Method == http.MethodPut {
+			version, sku = "after", cfg.Node.SKUName
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Request: r,
+			Body: io.NopCloser(strings.NewReader(fmt.Sprintf(`{"properties":{"provisioningState":"Succeeded","eTag":%q,"hardware":{"vmSize":%q},"kubernetes":{"orchestratorVersion":"1.34.0"}}}`, version, sku))),
+		}, nil
+	}))
+	var got SKUVersionChange
+	if err := EnsureMachineSKU(client, cfg, slog.Default(), func(change SKUVersionChange) error {
+		got = change
+		return nil
+	}).Do(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got != (SKUVersionChange{Before: "before", After: "after"}) {
+		t.Fatalf("unexpected SKU write receipt: %+v", got)
+	}
+}
+
 func TestARMMachineClientRetriesThrottledRequests(t *testing.T) {
 	t.Parallel()
 

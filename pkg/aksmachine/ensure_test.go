@@ -255,7 +255,7 @@ func TestInstalledMachineSKU(t *testing.T) {
 				Node: config.NodeConfig{SKUName: tt.configured}, Agent: config.AgentConfig{RequireMachineRegistration: ptr(true)},
 			}
 			for range 2 {
-				if err := EnsureMachineSKU(client, cfg, slog.Default()).Do(t.Context()); err != nil {
+				if err := EnsureMachineSKU(client, cfg, slog.Default(), nil).Do(t.Context()); err != nil {
 					t.Fatal(err)
 				}
 			}

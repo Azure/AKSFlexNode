@@ -78,8 +78,9 @@ func (c *armMachineClient) put(ctx context.Context, desired GoalState) (*Machine
 	clusterID := agentPoolID.Parent
 	c.logger.Info("creating or updating AKS machine", "machine", c.machineID.Name, "pool", agentPoolID.Name)
 	ifMatch, ifNoneMatch := desired.skuWriteConditions()
+	var initial *http.Response
 	poller, err := c.client.BeginCreateOrUpdate(
-		ctx,
+		policy.WithCaptureResponse(ctx, &initial),
 		c.machineID.ResourceGroupName,
 		clusterID.Name,
 		agentPoolID.Name,
@@ -100,6 +101,18 @@ func (c *armMachineClient) put(ctx context.Context, desired GoalState) (*Machine
 	result := machineFromARM(resp.Machine, c.machineID.String(), c.machineID.Name)
 	if err := validateMachineForGoal(result, desired); err != nil {
 		return nil, fmt.Errorf("validate create machine response: %w", err)
+	}
+	if desired.KubernetesVersion == "" && ifMatch != nil && initial != nil && (initial.StatusCode == http.StatusOK || initial.StatusCode == http.StatusCreated) {
+		// Record only the ETag returned by the conditional PUT itself; the
+		// poller's final GET could already include a later Kubernetes update.
+		var written armcontainerservice.Machine
+		if err := runtime.UnmarshalAsJSON(initial, &written); err != nil {
+			return nil, fmt.Errorf("read SKU write receipt: %w", err)
+		}
+		receipt := machineFromARM(written, "", "")
+		if receipt.Goal.SKUName == desired.SKUName {
+			result.skuWriteVersion = receipt.Goal.SettingsVersion
+		}
 	}
 	return result, nil
 }

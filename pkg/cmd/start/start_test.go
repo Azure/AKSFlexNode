@@ -242,7 +242,7 @@ func TestFreshBootstrapRegistersBeforeSavingAppliedState(t *testing.T) {
 				wantETag, wantCreates = "etag-registered", 0
 			}
 			log := slog.New(slog.DiscardHandler)
-			if err := registerBootstrap(t.Context(), log, cfg, machines, &goal, state, reapply); err != nil {
+			if err := registerBootstrap(t.Context(), log, cfg, machines, &goal, state, reapply, nil); err != nil {
 				t.Fatal(err)
 			}
 			worker := &bootstrapTestRuntime{}
@@ -299,7 +299,7 @@ func TestInstalledReapplyDoesNotContactOrRewriteMachine(t *testing.T) {
 		},
 	}
 	log := slog.New(slog.DiscardHandler)
-	if err := registerBootstrap(t.Context(), log, cfg, machines, &goal, state, reapply); err != nil {
+	if err := registerBootstrap(t.Context(), log, cfg, machines, &goal, state, reapply, nil); err != nil {
 		t.Fatal(err)
 	}
 	worker := &bootstrapTestRuntime{}
@@ -340,7 +340,7 @@ func TestInstalledReapplyEnsuresOnlySKU(t *testing.T) {
 	machines := &bootstrapTestMachine{remote: &aksmachine.Machine{Goal: aksmachine.GoalState{
 		KubernetesVersion: "1.36.0", SettingsVersion: "etag-pending",
 	}}}
-	if err := registerBootstrap(t.Context(), slog.Default(), cfg, machines, &goal, state, reapply); err != nil {
+	if err := registerBootstrap(t.Context(), slog.Default(), cfg, machines, &goal, state, reapply, nil); err != nil {
 		t.Fatal(err)
 	}
 	if machines.gets != 1 || machines.creates != 0 || machines.remote.Goal.SKUName != "Edge" || state.AppliedSettingsVersion != "etag-applied" {

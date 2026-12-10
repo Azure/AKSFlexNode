@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"k8s.io/client-go/util/cert"
+
 	"github.com/Azure/AKSFlexNode/pkg/internal/agentdeployment"
 
 	"github.com/Azure/AKSFlexNode/pkg/config"
@@ -126,6 +128,35 @@ contexts:
 	}
 	if restCfg.Impersonate.UserName != "flex-agent" {
 		t.Fatalf("Impersonate.UserName = %q", restCfg.Impersonate.UserName)
+	}
+}
+
+func TestInstalledMachineRESTConfigUsesStoredCertificate(t *testing.T) {
+	t.Parallel()
+	certPEM, keyPEM, err := cert.GenerateSelfSignedCertKey("localhost", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{}
+	cfg.Agent.NodeName = "test-node"
+	cfg.Azure.BootstrapToken = &config.BootstrapTokenConfig{Token: "unused.bootstrap-token"}
+	cfg.Node.Kubelet.ClusterFQDN = "https://localhost"
+	cfg.Node.Kubelet.CACertData = base64.StdEncoding.EncodeToString(certPEM)
+	dir := t.TempDir()
+	if _, err := installedMachineRESTConfig(cfg, "", dir); err == nil {
+		t.Fatal("missing certificate must not fall back to the bootstrap token")
+	}
+	for path, data := range map[string][]byte{"client.crt": certPEM, "client.key": keyPEM} {
+		if err := os.WriteFile(filepath.Join(dir, path), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stored, err := installedMachineRESTConfig(cfg, "", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.BearerToken != "" || stored.Transport == nil {
+		t.Fatal("installed request did not select the certificate transport")
 	}
 }
 

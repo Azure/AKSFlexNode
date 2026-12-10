@@ -95,7 +95,7 @@ type stateStore interface {
 	Delete(ctx context.Context) error
 }
 
-func NewFileStateStore() (stateStore, error) {
+func NewFileStateStore() (*fileStateStore, error) {
 	return newFileStateStore("")
 }
 
@@ -150,7 +150,35 @@ func (s *fileStateStore) Load(context.Context) (*State, error) {
 			return nil, fmt.Errorf("applied OCI worker has invalid slot or runtime configuration")
 		}
 	}
+	// Reapply may run while the daemon saves a new worker state. Store the
+	// one-time SKU transition separately rather than overwrite that state.
+	receipt, err := os.ReadFile(filepath.Clean(s.skuVersionPath()))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("read SKU settings version: %w", err)
+	}
+	if err == nil {
+		var change aksmachine.SKUVersionChange
+		if err := json.Unmarshal(receipt, &change); err != nil {
+			return nil, fmt.Errorf("decode SKU settings version: %w", err)
+		}
+		if change.Before == "" || change.After == "" {
+			return nil, fmt.Errorf("incomplete SKU settings version")
+		}
+		if state.AppliedSettingsVersion == change.Before {
+			state.AppliedSettingsVersion = change.After
+		}
+	}
 	return &state, nil
+}
+
+func (s *fileStateStore) skuVersionPath() string { return s.path + ".sku-version" }
+
+func (s *fileStateStore) RecordSKUVersion(change aksmachine.SKUVersionChange) error {
+	data, err := json.Marshal(change)
+	if err != nil {
+		return err
+	}
+	return utilio.InstallFile(s.skuVersionPath(), bytes.NewReader(data), stateFileMode)
 }
 
 func (s *fileStateStore) Save(_ context.Context, state *State) error {
@@ -177,6 +205,9 @@ func (s *fileStateStore) Delete(context.Context) error {
 	}
 	if err := os.Remove(s.checksumPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove daemon state checksum %s: %w", s.checksumPath(), err)
+	}
+	if err := os.Remove(s.skuVersionPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove SKU settings version: %w", err)
 	}
 	return nil
 }

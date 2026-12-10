@@ -102,20 +102,7 @@ func runStart(ctx context.Context, cfg *config.Config) error {
 		}
 	}
 	start := time.Now()
-	var machines aksmachine.MachineClient
-	if !reapply || cfg.Node.SKUName != "" {
-		plugin, err := agentdeployment.CredentialPlugin()
-		if err != nil {
-			return fmt.Errorf("create AKS machine client: %w", err)
-		}
-		machines, err = aksmachine.NewMachineClient(cfg, logger, aksmachine.MachineClientOptions{
-			CredentialPlugin: plugin,
-		})
-		if err != nil {
-			return fmt.Errorf("create AKS machine client: %w", err)
-		}
-	}
-	if err := registerBootstrap(ctx, logger, cfg, machines, &goal, state, reapply); err != nil {
+	if err := registerConfiguredMachine(ctx, logger, cfg, &goal, state, reapply, stateStore.RecordSKUVersion); err != nil {
 		return err
 	}
 
@@ -178,10 +165,40 @@ func selectBootstrap(cfg *config.Config, applied *daemon.State) (*daemon.State, 
 	return state, goal, false, nil
 }
 
-func registerBootstrap(ctx context.Context, log *slog.Logger, cfg *config.Config, machines aksmachine.MachineClient, goal *aksmachine.GoalState, state *daemon.State, reapply bool) error {
+func registerConfiguredMachine(ctx context.Context, log *slog.Logger, cfg *config.Config, goal *aksmachine.GoalState, state *daemon.State, reapply bool, record func(aksmachine.SKUVersionChange) error) error {
+	if reapply && cfg.Node.SKUName == "" {
+		return nil
+	}
+	machines, err := registrationClient(cfg, log, reapply)
+	if err != nil {
+		if reapply && (cfg.Agent.RequireMachineRegistration == nil || !*cfg.Agent.RequireMachineRegistration) {
+			log.Warn("skipping SKU registration after machine client setup failed", "error", err)
+			return nil
+		}
+		return fmt.Errorf("create AKS machine client: %w", err)
+	}
+	return registerBootstrap(ctx, log, cfg, machines, goal, state, reapply, record)
+}
+
+func registrationClient(cfg *config.Config, log *slog.Logger, reapply bool) (aksmachine.MachineClient, error) {
+	plugin, err := agentdeployment.CredentialPlugin()
+	if err != nil {
+		return nil, err
+	}
+	opts := aksmachine.MachineClientOptions{CredentialPlugin: plugin}
+	if reapply && cfg.Agent.MachineClient.Mode == config.MachineClientModeInCluster {
+		opts.KubernetesRESTConfig, err = daemon.InstalledMachineRESTConfig(cfg, plugin)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return aksmachine.NewMachineClient(cfg, log, opts)
+}
+
+func registerBootstrap(ctx context.Context, log *slog.Logger, cfg *config.Config, machines aksmachine.MachineClient, goal *aksmachine.GoalState, state *daemon.State, reapply bool, record func(aksmachine.SKUVersionChange) error) error {
 	if reapply {
 		// The caller's bootstrap goal is not authoritative for an installed worker.
-		return aksmachine.EnsureMachineSKU(machines, cfg, log).Do(ctx)
+		return aksmachine.EnsureMachineSKU(machines, cfg, log, record).Do(ctx)
 	}
 	required := cfg.Agent.RequireMachineRegistration != nil && *cfg.Agent.RequireMachineRegistration
 	if err := phases.ExecuteTask(ctx, log, aksmachine.EnsureMachine(machines, goal, required, log)); err != nil {
