@@ -654,10 +654,8 @@ func TestToAgentConfig_NSpawnLifecycle(t *testing.T) {
 			if err := agentconfig.ValidateNSpawnLifecycle(ac.NSpawnLifecycle); err != nil {
 				t.Fatalf("unbounded rejects the hooks' commands: %v", err)
 			}
-			rootFS, err := goalstates.ResolveNSpawnConfig(ac, goalstates.NSpawnMachineKube1)
-			if err != nil {
-				t.Fatalf("ResolveNSpawnConfig: %v", err)
-			}
+			// Hook selection does not require probing the test host's GPU readiness.
+			rootFS := &goalstates.RootFS{NSpawnLifecycle: ac.NSpawnLifecycle}
 			if rootFS.UsesLifecycleHelper() {
 				t.Fatal("the machine's hooks would still run the lifecycle helper")
 			}

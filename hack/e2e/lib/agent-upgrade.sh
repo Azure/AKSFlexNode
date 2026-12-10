@@ -498,7 +498,8 @@ _host_root_migration_assert_kept_linked() {
   remote_exec "${vm_ip}" "SINCE='${since}' bash -s" <<'REMOTE'
 set -euo pipefail
 declined() {
-  sudo journalctl -u aks-flex-node-agent.service --since "${SINCE}" --no-pager 2>/dev/null | grep -Fq 'mounted noexec'
+  sudo journalctl -u aks-flex-node-agent.service --since "${SINCE}" --no-pager \
+    --grep='mounted noexec' -n 1 >/dev/null
 }
 for _ in $(seq 1 60); do
   declined && break

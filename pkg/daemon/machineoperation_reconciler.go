@@ -130,8 +130,9 @@ func machineOperationReconciler(
 	}
 
 	target := flexHostSoftRebootTarget{machineName: opts.AKSMachineName, nodeName: opts.NodeName}
+	// Keep client-side filtering compatible with older MachineOperation CRDs.
 	softReboot, err := daemon.NewHostSoftRebootHandler(
-		opts.Client, opts.Reader, opts.Log, target, host, &opts.Gate.stopping,
+		opts.Client, opts.Reader, opts.Log, target, host, &opts.Gate.stopping, false,
 	)
 	if err != nil {
 		return machineOperationReconcilerResult{}, fmt.Errorf("create HostSoftReboot handler: %w", err)
