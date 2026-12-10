@@ -27,6 +27,45 @@ func TestKubeletConfigJSON(t *testing.T) {
 	}
 }
 
+func TestKubeletConfigDir(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name    string
+		json    string
+		want    string
+		wantErr string
+	}{
+		{name: "unset", json: `{}`},
+		{name: "absolute path", json: `{"node":{"kubelet":{"configDir":"/etc/kubernetes/kubelet.conf.d"}}}`, want: "/etc/kubernetes/kubelet.conf.d"},
+		{name: "relative path", json: `{"node":{"kubelet":{"configDir":"kubelet.conf.d"}}}`, wantErr: "must be an absolute path"},
+		{name: "unsafe path", json: `{"node":{"kubelet":{"configDir":"/etc/kubernetes/config'prod'.d"}}}`, wantErr: "unsafe in a systemd argument"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var cfg Config
+			if err := json.Unmarshal([]byte(tt.json), &cfg); err != nil {
+				t.Fatalf("unmarshal config: %v", err)
+			}
+			cfg.setNodeDefaults()
+			err := cfg.Node.Kubelet.validate()
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("validate error = %v, want substring %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("validate: %v", err)
+			}
+			if got := ToAgentConfig(&cfg, "kube1").Kubelet.ConfigDir; got != tt.want {
+				t.Fatalf("Kubelet.ConfigDir = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestKubeletServerTLSBootstrap(t *testing.T) {
 	t.Parallel()
 
@@ -38,6 +77,8 @@ func TestKubeletServerTLSBootstrap(t *testing.T) {
 		{name: "default", json: `{}`, want: true},
 		{name: "explicitly enabled", json: `{"node":{"kubelet":{"serverTLSBootstrap":true}}}`, want: true},
 		{name: "explicitly disabled", json: `{"node":{"kubelet":{"serverTLSBootstrap":false}}}`, want: false},
+		{name: "default overrides extra", json: `{"node":{"kubelet":{"experimentalSettings":{"serverTLSBootstrap":false}}}}`, want: true},
+		{name: "explicit setting overrides extra", json: `{"node":{"kubelet":{"serverTLSBootstrap":false,"experimentalSettings":{"serverTLSBootstrap":true}}}}`, want: false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
