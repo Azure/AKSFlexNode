@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-10
+
 ### Added
 
 - Support untyped, Kubernetes-version-dependent `node.kubelet.experimentalSettings` fields, including image-pull concurrency settings, while retaining precedence for existing typed settings ([#483](https://github.com/Azure/AKSFlexNode/issues/483)).
@@ -75,7 +77,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Made release publishing safe to rerun for an existing tag ([#304](https://github.com/Azure/AKSFlexNode/pull/304)).
 
-[Unreleased]: https://github.com/Azure/AKSFlexNode/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/Azure/AKSFlexNode/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/Azure/AKSFlexNode/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Azure/AKSFlexNode/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Azure/AKSFlexNode/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Azure/AKSFlexNode/compare/v0.1.11...v0.2.0
