@@ -42,7 +42,7 @@ func TestOCIReapplyUsesPersistedSlotAndConfig(t *testing.T) {
 			}
 
 			machines := &bootstrapTestMachine{}
-			if err := registerBootstrap(t.Context(), log, cfg, machines, &goal, state, reapply); err != nil {
+			if err := registerBootstrap(t.Context(), log, cfg, machines, &goal, state, reapply, nil); err != nil {
 				t.Fatal(err)
 			}
 

@@ -167,6 +167,24 @@ func TestClusterEndpointCreateVerifiesPrecreatedMachine(t *testing.T) {
 	}
 }
 
+func TestClusterEndpointCannotAdoptMissingSKU(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"properties":{"eTag":"42","kubernetes":{"orchestratorVersion":"1.34.0"}}}`)
+	}))
+	t.Cleanup(server.Close)
+	goal := GoalState{KubernetesVersion: "1.34.0", SKUName: "Edge"}
+	client := newTestClusterEndpointClient(t, server.URL, "node1")
+	err := EnsureMachine(client, &goal, true, slog.Default()).Do(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "vmSize") || goal.SettingsVersion != "" {
+		t.Fatalf("read-only endpoint appeared to register missing SKU: err=%v, goal=%#v", err, goal)
+	}
+}
+
 func TestClusterEndpointPatchStatusSendsMutation(t *testing.T) {
 	t.Parallel()
 

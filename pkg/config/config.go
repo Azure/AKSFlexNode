@@ -270,6 +270,7 @@ type OfflineArtifactsConfig struct {
 // NodeConfig holds configuration settings for the Kubernetes node.
 type NodeConfig struct {
 	MaxPods int               `json:"maxPods"`
+	SKUName string            `json:"skuName,omitempty"`
 	Labels  map[string]string `json:"labels"`
 	// Taints to apply at node registration time via --register-with-taints.
 	// Each entry must use the kubelet taint format: "key=value:Effect" or "key:Effect"

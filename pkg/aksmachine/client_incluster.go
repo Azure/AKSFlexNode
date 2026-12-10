@@ -114,11 +114,20 @@ func clusterEndpointBaseURL(restCfg *rest.Config, endpointURL string) (*url.URL,
 }
 
 func (c *clusterEndpointClient) Create(ctx context.Context, desired GoalState) (*Machine, error) {
+	if err := desired.validate(); err != nil {
+		return nil, fmt.Errorf("validate goal state: %w", err)
+	}
+	return c.put(ctx, desired)
+}
+
+func (c *clusterEndpointClient) EnsureSKU(ctx context.Context, skuName, settingsVersion string) (*Machine, error) {
+	return c.put(ctx, GoalState{SKUName: skuName, SettingsVersion: settingsVersion})
+}
+
+func (c *clusterEndpointClient) put(ctx context.Context, desired GoalState) (*Machine, error) {
 	requestURL := c.machineURL(c.nodeName)
 	payload := armcontainerservice.Machine{
-		Properties: &armcontainerservice.MachineProperties{
-			Kubernetes: buildK8sProfile(desired),
-		},
+		Properties: buildMachineProperties(desired),
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -130,6 +139,11 @@ func (c *clusterEndpointClient) Create(ctx context.Context, desired GoalState) (
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/json")
+	if ifMatch, ifNoneMatch := desired.skuWriteConditions(); ifMatch != nil {
+		req.Header.Set("If-Match", *ifMatch)
+	} else if ifNoneMatch != nil {
+		req.Header.Set("If-None-Match", *ifNoneMatch)
+	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -161,7 +175,7 @@ func (c *clusterEndpointClient) Create(ctx context.Context, desired GoalState) (
 	if machine.Name == "" {
 		machine.Name = c.nodeName
 	}
-	if err := validateAdoptedMachine(machine, desired); err != nil {
+	if err := validateMachineForGoal(machine, desired); err != nil {
 		return nil, err
 	}
 	return machine, nil
@@ -172,20 +186,10 @@ func (c *clusterEndpointClient) adoptExistingMachine(ctx context.Context, desire
 	if err != nil {
 		return nil, fmt.Errorf("verify pre-created machine from cluster endpoint: %w", err)
 	}
-	if err := validateAdoptedMachine(machine, desired); err != nil {
+	if err := validateMachineForGoal(machine, desired); err != nil {
 		return nil, err
 	}
 	return machine, nil
-}
-
-func validateAdoptedMachine(machine *Machine, desired GoalState) error {
-	if err := machine.Validate(); err != nil {
-		return fmt.Errorf("cluster endpoint returned invalid machine: %w", err)
-	}
-	if desired.KubernetesVersion != "" && machine.Goal.KubernetesVersion != "" && machine.Goal.KubernetesVersion != desired.KubernetesVersion {
-		return fmt.Errorf("pre-created machine Kubernetes version %q does not match desired %q", machine.Goal.KubernetesVersion, desired.KubernetesVersion)
-	}
-	return nil
 }
 
 func (c *clusterEndpointClient) Get(ctx context.Context) (*Machine, error) {

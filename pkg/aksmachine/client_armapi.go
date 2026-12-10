@@ -63,22 +63,30 @@ func (c *armMachineClient) Create(ctx context.Context, desired GoalState) (*Mach
 	if err := desired.validate(); err != nil {
 		return nil, fmt.Errorf("validate goal state: %w", err)
 	}
+	return c.put(ctx, desired)
+}
+
+func (c *armMachineClient) EnsureSKU(ctx context.Context, skuName, settingsVersion string) (*Machine, error) {
+	return c.put(ctx, GoalState{SKUName: skuName, SettingsVersion: settingsVersion})
+}
+
+func (c *armMachineClient) put(ctx context.Context, desired GoalState) (*Machine, error) {
 	params := armcontainerservice.Machine{
-		Properties: &armcontainerservice.MachineProperties{
-			Kubernetes: buildK8sProfile(desired),
-		},
+		Properties: buildMachineProperties(desired),
 	}
 	agentPoolID := c.machineID.Parent
 	clusterID := agentPoolID.Parent
 	c.logger.Info("creating or updating AKS machine", "machine", c.machineID.Name, "pool", agentPoolID.Name)
+	ifMatch, ifNoneMatch := desired.skuWriteConditions()
+	var initial *http.Response
 	poller, err := c.client.BeginCreateOrUpdate(
-		ctx,
+		policy.WithCaptureResponse(ctx, &initial),
 		c.machineID.ResourceGroupName,
 		clusterID.Name,
 		agentPoolID.Name,
 		c.machineID.Name,
 		params,
-		nil,
+		&armcontainerservice.MachinesClientBeginCreateOrUpdateOptions{IfMatch: ifMatch, IfNoneMatch: ifNoneMatch},
 	)
 	if err != nil {
 		return nil, fmt.Errorf("begin create machine %q: %w", c.machineID.Name, err)
@@ -91,8 +99,20 @@ func (c *armMachineClient) Create(ctx context.Context, desired GoalState) (*Mach
 		return nil, err
 	}
 	result := machineFromARM(resp.Machine, c.machineID.String(), c.machineID.Name)
-	if err := result.Validate(); err != nil {
+	if err := validateMachineForGoal(result, desired); err != nil {
 		return nil, fmt.Errorf("validate create machine response: %w", err)
+	}
+	if desired.KubernetesVersion == "" && ifMatch != nil && initial != nil && (initial.StatusCode == http.StatusOK || initial.StatusCode == http.StatusCreated) {
+		// Record only the ETag returned by the conditional PUT itself; the
+		// poller's final GET could already include a later Kubernetes update.
+		var written armcontainerservice.Machine
+		if err := runtime.UnmarshalAsJSON(initial, &written); err != nil {
+			return nil, fmt.Errorf("read SKU write receipt: %w", err)
+		}
+		receipt := machineFromARM(written, "", "")
+		if receipt.Goal.SKUName == desired.SKUName {
+			result.skuWriteVersion = receipt.Goal.SettingsVersion
+		}
 	}
 	return result, nil
 }
@@ -282,6 +302,19 @@ func buildK8sProfile(goal GoalState) *armcontainerservice.MachineKubernetesProfi
 	return p
 }
 
+func buildMachineProperties(goal GoalState) *armcontainerservice.MachineProperties {
+	properties := &armcontainerservice.MachineProperties{}
+	// SKU-only updates must omit Kubernetes entirely: a serialized profile would
+	// replay stale settings or turn absent fields such as maxPods into zeroes.
+	if goal.KubernetesVersion != "" {
+		properties.Kubernetes = buildK8sProfile(goal)
+	}
+	if goal.SKUName != "" {
+		properties.Hardware = &armcontainerservice.MachineHardwareProfile{VMSize: &goal.SKUName}
+	}
+	return properties
+}
+
 func stringPointerMap(values map[string]string) map[string]*string {
 	if values == nil {
 		return nil
@@ -329,6 +362,9 @@ func machineFromARM(machine armcontainerservice.Machine, defaultID, defaultName 
 	}
 
 	properties := machine.Properties
+	if properties.Hardware != nil && properties.Hardware.VMSize != nil {
+		result.Goal.SKUName = *properties.Hardware.VMSize
+	}
 	if properties.Kubernetes != nil {
 		kubernetes := properties.Kubernetes
 		if kubernetes.OrchestratorVersion != nil {

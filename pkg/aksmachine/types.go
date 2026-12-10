@@ -16,6 +16,7 @@ import (
 type GoalState struct {
 	KubernetesVersion          string            `json:"kubernetesVersion,omitempty"`
 	SettingsVersion            string            `json:"settingsVersion,omitempty"`
+	SKUName                    string            `json:"skuName,omitempty"`
 	MaxPods                    int               `json:"maxPods,omitempty"`
 	NodeLabels                 map[string]string `json:"nodeLabels,omitempty"`
 	NodeTaints                 []string          `json:"nodeTaints,omitempty"`
@@ -26,6 +27,19 @@ type GoalState struct {
 type KubeletConfig struct {
 	ImageGCHighThreshold int `json:"imageGCHighThreshold,omitempty"`
 	ImageGCLowThreshold  int `json:"imageGCLowThreshold,omitempty"`
+}
+
+// A registration carrying a SKU must still match the Machine (or absence)
+// observed by the preceding GET. Leave legacy SKU-less registration unchanged.
+func (g GoalState) skuWriteConditions() (ifMatch, ifNoneMatch *string) {
+	if g.SKUName == "" {
+		return nil, nil
+	}
+	if g.SettingsVersion != "" {
+		return &g.SettingsVersion, nil
+	}
+	anyVersion := "*"
+	return nil, &anyVersion
 }
 
 func (g GoalState) validate() error {
@@ -52,6 +66,7 @@ func (g GoalState) validate() error {
 func GoalStateFromConfig(cfg *config.Config) (GoalState, error) {
 	goal := GoalState{
 		KubernetesVersion: cfg.Components.Kubernetes,
+		SKUName:           cfg.Node.SKUName,
 		MaxPods:           cfg.Node.MaxPods,
 		NodeLabels:        maps.Clone(cfg.Node.Labels),
 		NodeTaints:        slices.Clone(cfg.Node.Taints),
@@ -89,6 +104,22 @@ type Machine struct {
 	Name   string    `json:"name,omitempty"`
 	Goal   GoalState `json:"goal"`
 	Status Status    `json:"status"`
+	// Only the authoritative conditional PUT can attest to this version.
+	// A later poll or read-only endpoint can return unrelated pending settings.
+	skuWriteVersion string
+}
+
+// SKUVersionChange identifies two Machine versions separated only by a SKU write.
+type SKUVersionChange struct {
+	Before string `json:"before"`
+	After  string `json:"after"`
+}
+
+// SKUVersionStore serializes a SKU write and its local receipt with the
+// daemon's reads of the corresponding Machine and applied settings.
+type SKUVersionStore interface {
+	WithMachineLock(context.Context, func() error) error
+	RecordSKUVersion(SKUVersionChange) error
 }
 
 // Validate verifies that a Machine returned by AKS contains a goal suitable
@@ -112,6 +143,9 @@ func (m *Machine) Validate() error {
 // implementations of this interface.
 type MachineClient interface {
 	Create(ctx context.Context, desired GoalState) (*Machine, error)
+	// EnsureSKU writes only hardware.vmSize after the caller observes a missing SKU.
+	// The observed settings version guards against concurrent changes.
+	EnsureSKU(ctx context.Context, skuName, settingsVersion string) (*Machine, error)
 	Get(ctx context.Context) (*Machine, error)
 	PatchStatus(ctx context.Context, status Status) error
 }

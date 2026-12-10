@@ -1,12 +1,15 @@
 package aksmachine
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"log/slog"
 	"strings"
 	"testing"
+
+	"github.com/Azure/AKSFlexNode/pkg/config"
 )
 
 func TestEnsureMachineCreateFailure(t *testing.T) {
@@ -194,6 +197,92 @@ func TestEnsureMachineRejectsUnchangedRemoteVersionAfterUpdate(t *testing.T) {
 	}
 }
 
+func TestEnsureMachineSKUConflictPrecedesVersionUpdate(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name    string
+		require bool
+		version string
+	}{
+		{"required", true, "1.35.1"},
+		{"required with version drift", true, "1.34.0"},
+		{"best effort with version drift", false, "1.34.0"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var logs bytes.Buffer
+			goal := GoalState{KubernetesVersion: "1.35.1", SKUName: "Edge"}
+			client := &ensureMachineClient{machine: &Machine{Goal: GoalState{
+				KubernetesVersion: tt.version, SettingsVersion: "original", SKUName: "Edge ",
+			}}}
+			err := EnsureMachine(client, &goal, tt.require, slog.New(slog.NewTextHandler(&logs, nil))).Do(t.Context())
+			if tt.require && (err == nil || !strings.Contains(err.Error(), "vmSize")) {
+				t.Fatalf("expected SKU conflict, got %v", err)
+			}
+			if !tt.require && (err != nil || !strings.Contains(logs.String(), "vmSize")) {
+				t.Fatalf("expected logged conflict, got err=%v logs=%s", err, &logs)
+			}
+			if client.createCalls != 0 || client.skuWrites != 0 || goal.SettingsVersion != "" {
+				t.Fatalf("conflict wrote a Machine or adopted settings: creates=%d skuWrites=%d goal=%#v", client.createCalls, client.skuWrites, goal)
+			}
+		})
+	}
+}
+
+func TestInstalledMachineSKU(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name        string
+		configured  string
+		remote      string
+		missing     bool
+		wantUpdates int
+	}{
+		{name: "set missing SKU once", configured: "Edge", wantUpdates: 1},
+		{name: "equal", configured: "Edge", remote: "Edge"},
+		{name: "omitted keeps remote", remote: "Edge"},
+		{name: "do not recreate deleted machine", configured: "Edge", missing: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			client := &ensureMachineClient{}
+			if !tt.missing {
+				client.machine = &Machine{Goal: GoalState{KubernetesVersion: "1.36.0", SettingsVersion: "pending", SKUName: tt.remote}}
+			}
+			cfg := &config.Config{
+				Node: config.NodeConfig{SKUName: tt.configured}, Agent: config.AgentConfig{RequireMachineRegistration: ptr(true)},
+			}
+			for range 2 {
+				if err := EnsureMachineSKU(client, cfg, slog.Default(), nil).Do(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if client.skuWrites != tt.wantUpdates || client.createCalls != 0 {
+				t.Fatalf("skuWrites=%d creates=%d; want %d metadata-only updates", client.skuWrites, client.createCalls, tt.wantUpdates)
+			}
+		})
+	}
+}
+
+func TestEnsureMachineVerifiesReturnedSKU(t *testing.T) {
+	t.Parallel()
+	for _, returned := range []string{"", "different"} {
+		t.Run("returned="+returned, func(t *testing.T) {
+			t.Parallel()
+			goal := GoalState{KubernetesVersion: "1.35.1", SKUName: "Edge"}
+			client := &ensureMachineClient{createResult: &Machine{Goal: GoalState{
+				KubernetesVersion: goal.KubernetesVersion, SettingsVersion: "new", SKUName: returned,
+			}}}
+			err := EnsureMachine(client, &goal, true, slog.Default()).Do(t.Context())
+			if err == nil || !strings.Contains(err.Error(), "vmSize") || goal.SettingsVersion != "" {
+				t.Fatalf("accepted unconfirmed SKU: goal=%#v err=%v", goal, err)
+			}
+		})
+	}
+}
+
 func TestEnsureMachineRejectsInvalidExistingMachine(t *testing.T) {
 	t.Parallel()
 
@@ -250,6 +339,7 @@ type ensureMachineClient struct {
 	getErr       error
 	createErr    error
 	createCalls  int
+	skuWrites    int
 	createdGoal  GoalState
 }
 
@@ -277,6 +367,12 @@ func (c *ensureMachineClient) Create(_ context.Context, goal GoalState) (*Machin
 
 func (c *ensureMachineClient) PatchStatus(context.Context, Status) error {
 	return nil
+}
+
+func (c *ensureMachineClient) EnsureSKU(_ context.Context, skuName, _ string) (*Machine, error) {
+	c.skuWrites++
+	c.machine.Goal.SKUName = skuName
+	return c.machine, nil
 }
 
 var _ MachineClient = (*ensureMachineClient)(nil)

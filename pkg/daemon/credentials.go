@@ -20,6 +20,30 @@ const (
 	daemonCredentialGroup = "aks-flex-node-daemons" //nolint:gosec // Kubernetes group name, not a credential.
 )
 
+// InstalledMachineRESTConfig authenticates a one-shot reapply without starting a
+// second certificate manager or presenting the node's original bootstrap token.
+func InstalledMachineRESTConfig(cfg *config.Config, plugin string) (*rest.Config, error) {
+	return installedMachineRESTConfig(cfg, plugin, filepath.Join(config.ConfigDir, daemonCredentialDir))
+}
+
+func installedMachineRESTConfig(cfg *config.Config, plugin, credentialDir string) (*rest.Config, error) {
+	base, err := bootstrapCredentialRESTConfig(cfg, plugin)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.UsesKubeconfigCredentials() || !cfg.IsBootstrapTokenConfigured() {
+		return base, nil
+	}
+	stored, found, err := daemoncred.StoredRESTConfig(base, cfg.Agent.NodeName, daemonControllerCertificateOptions(credentialDir))
+	if err != nil {
+		return nil, fmt.Errorf("load installed daemon certificate: %w", err)
+	}
+	if !found {
+		return nil, fmt.Errorf("no valid installed daemon certificate for node %q", cfg.Agent.NodeName)
+	}
+	return stored, nil
+}
+
 func daemonRESTConfig(ctx context.Context, cfg *config.Config) (*rest.Config, func(), error) {
 	plugin, err := agentdeployment.CredentialPlugin()
 	if err != nil {

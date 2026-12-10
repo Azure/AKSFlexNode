@@ -11,6 +11,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
+
+	"golang.org/x/sys/unix"
+	"k8s.io/apimachinery/pkg/util/wait"
 
 	"github.com/Azure/AKSFlexNode/pkg/aksmachine"
 	"github.com/Azure/AKSFlexNode/pkg/config"
@@ -95,7 +99,7 @@ type stateStore interface {
 	Delete(ctx context.Context) error
 }
 
-func NewFileStateStore() (stateStore, error) {
+func NewFileStateStore() (*fileStateStore, error) {
 	return newFileStateStore("")
 }
 
@@ -150,7 +154,59 @@ func (s *fileStateStore) Load(context.Context) (*State, error) {
 			return nil, fmt.Errorf("applied OCI worker has invalid slot or runtime configuration")
 		}
 	}
+	// Reapply may run while the daemon saves a new worker state. Store the
+	// one-time SKU transition separately rather than overwrite that state.
+	receipt, err := os.ReadFile(filepath.Clean(s.skuVersionPath()))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("read SKU settings version: %w", err)
+	}
+	if err == nil {
+		var change aksmachine.SKUVersionChange
+		if err := json.Unmarshal(receipt, &change); err != nil {
+			return nil, fmt.Errorf("decode SKU settings version: %w", err)
+		}
+		if change.Before == "" || change.After == "" {
+			return nil, fmt.Errorf("incomplete SKU settings version")
+		}
+		if state.AppliedSettingsVersion == change.Before {
+			state.AppliedSettingsVersion = change.After
+		}
+	}
 	return &state, nil
+}
+
+func (s *fileStateStore) skuVersionPath() string { return s.path + ".sku-version" }
+
+// WithMachineLock is shared by start reapply and the running daemon. The
+// lock file stays in place: unlinking a held flock would allow a second owner.
+func (s *fileStateStore) WithMachineLock(ctx context.Context, action func() error) (err error) {
+	if err := os.MkdirAll(filepath.Dir(s.path), 0o750); err != nil {
+		return fmt.Errorf("create machine lock directory: %w", err)
+	}
+	file, err := os.OpenFile(filepath.Clean(s.path+".lock"), os.O_CREATE|os.O_RDWR, stateFileMode)
+	if err != nil {
+		return fmt.Errorf("open machine lock: %w", err)
+	}
+	defer func() { err = errors.Join(err, file.Close()) }()
+	err = wait.PollUntilContextCancel(ctx, 100*time.Millisecond, true, func(context.Context) (bool, error) {
+		err := unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EINTR) {
+			return false, nil
+		}
+		return err == nil, err
+	})
+	if err != nil {
+		return fmt.Errorf("acquire machine lock: %w", err)
+	}
+	return action()
+}
+
+func (s *fileStateStore) RecordSKUVersion(change aksmachine.SKUVersionChange) error {
+	data, err := json.Marshal(change)
+	if err != nil {
+		return err
+	}
+	return utilio.InstallFile(s.skuVersionPath(), bytes.NewReader(data), stateFileMode)
 }
 
 func (s *fileStateStore) Save(_ context.Context, state *State) error {
@@ -177,6 +233,9 @@ func (s *fileStateStore) Delete(context.Context) error {
 	}
 	if err := os.Remove(s.checksumPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove daemon state checksum %s: %w", s.checksumPath(), err)
+	}
+	if err := os.Remove(s.skuVersionPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove SKU settings version: %w", err)
 	}
 	return nil
 }

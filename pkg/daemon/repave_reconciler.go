@@ -69,12 +69,17 @@ type decision struct {
 	Reason string
 }
 
+type machineSnapshotStore interface {
+	stateStore
+	WithMachineLock(context.Context, func() error) error
+}
+
 type repaveReconciler struct {
 	log         *slog.Logger
 	machines    aksmachine.MachineClient
 	client      client.Client
 	runtime     agentruntime.Runtime
-	state       stateStore
+	state       machineSnapshotStore
 	cfg         *config.Config
 	refresher   bootstrapDataRefresher
 	resolve     machineGoalResolver
@@ -95,7 +100,7 @@ type repaveReconcilerOptions struct {
 	Machines    aksmachine.MachineClient
 	Client      client.Client
 	Runtime     agentruntime.Runtime
-	State       stateStore
+	State       machineSnapshotStore
 	Config      *config.Config
 	Refresher   bootstrapDataRefresher
 	HookUnits   func(*slog.Logger) phases.Task
@@ -203,14 +208,20 @@ func (r *repaveReconciler) ReconcileRepave(ctx context.Context, source string) (
 }
 
 func (r *repaveReconciler) reconcileOnce(ctx context.Context) error {
-	state, err := r.state.Load(ctx)
-	if err != nil {
-		_ = r.patchStatus(ctx, aksmachine.ProvisioningStateFailed, "", err.Error())
+	// Pair the applied baseline and Machine read. A concurrent reapply must
+	// not publish a new remote ETag between these reads without its receipt.
+	var state *State
+	var machineSnap machineSnapshot
+	if err := r.state.WithMachineLock(ctx, func() error {
+		var err error
+		state, err = r.state.Load(ctx)
+		if err != nil {
+			_ = r.patchStatus(ctx, aksmachine.ProvisioningStateFailed, "", err.Error())
+			return err
+		}
+		machineSnap, err = r.machineSnapshot(ctx)
 		return err
-	}
-
-	machineSnap, err := r.machineSnapshot(ctx)
-	if err != nil {
+	}); err != nil {
 		return err
 	}
 	nodeSnap, err := r.nodeSnapshot(ctx)

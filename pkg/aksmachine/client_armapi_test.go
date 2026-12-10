@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"math"
 	"net/http"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -199,6 +201,123 @@ func TestARMMachineClientOptions(t *testing.T) {
 	if opts.Retry.StatusCodes != nil {
 		t.Fatalf("StatusCodes = %v, want nil to preserve Azure SDK transient status defaults", opts.Retry.StatusCodes)
 	}
+}
+
+func TestARMMachineSKURegistration(t *testing.T) {
+	t.Parallel()
+
+	const sku = " Edge-SKU.1 "
+	for _, tt := range []struct {
+		name         string
+		configured   string
+		existing     bool
+		versionDrift bool
+	}{
+		{name: "create without hardware"},
+		{name: "create with exact SKU", configured: sku},
+		{name: "ensure missing SKU without Kubernetes settings", configured: sku, existing: true},
+		{name: "update version and SKU conditionally", configured: sku, existing: true, versionDrift: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			exists, stored, puts := tt.existing, "", 0
+			client := newTestARMMachineClient(t, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Request: r}
+				switch r.Method {
+				case http.MethodGet:
+					if !exists {
+						resp.StatusCode = http.StatusNotFound
+						resp.Body = http.NoBody
+						return resp, nil
+					}
+				case http.MethodPut:
+					puts++
+					headers := http.Header{}
+					for key, values := range r.Header {
+						headers[http.CanonicalHeaderKey(key)] = values
+					}
+					if tt.existing && headers.Get("If-Match") != "etag-0" || !tt.existing && tt.configured != "" && headers.Get("If-None-Match") != "*" {
+						t.Errorf("unexpected write preconditions: If-Match=%q If-None-Match=%q", headers.Get("If-Match"), headers.Get("If-None-Match"))
+					}
+					var body map[string]any
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						t.Fatal(err)
+					}
+					properties := map[string]any{}
+					if !tt.existing || tt.versionDrift {
+						properties["kubernetes"] = map[string]any{"orchestratorVersion": "1.34.0", "maxPods": float64(30)}
+					}
+					if tt.configured != "" {
+						properties["hardware"] = map[string]any{"vmSize": tt.configured}
+					}
+					if !reflect.DeepEqual(body, map[string]any{"properties": properties}) {
+						t.Errorf("PUT = %#v, want only properties %#v", body, properties)
+					}
+					exists, stored = true, tt.configured
+				default:
+					t.Fatalf("unexpected request %s", r.Method)
+				}
+				version := "1.34.0"
+				if tt.versionDrift && puts == 0 {
+					version = "1.33.0"
+				}
+				resp.Body = io.NopCloser(strings.NewReader(fmt.Sprintf(`{"properties":{"provisioningState":"Succeeded","eTag":"etag-%d","hardware":{"vmSize":%q},"kubernetes":{"orchestratorVersion":%q,"maxPods":110,"nodeLabels":{"remote":"keep"}}}}`, puts, stored, version)))
+				return resp, nil
+			}))
+
+			for i := 0; i < 2; i++ {
+				goal := GoalState{KubernetesVersion: "1.34.0", SKUName: tt.configured, MaxPods: 30}
+				if err := EnsureMachine(client, &goal, true, slog.Default()).Do(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if puts != 1 || goal.SettingsVersion != "etag-1" || goal.MaxPods != 30 {
+					t.Fatalf("registration %d: puts=%d goal=%#v", i+1, puts, goal)
+				}
+			}
+		})
+	}
+}
+
+func TestInstalledSKURecordsConditionalPUTVersion(t *testing.T) {
+	t.Parallel()
+	cfg := testARMConfig(testClusterResourceID, "flex-node-1", "1.34.0")
+	cfg.Node.SKUName = "Edge"
+	cfg.Agent.RequireMachineRegistration = ptr(true)
+	client := newTestARMMachineClient(t, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		version, sku := "before", ""
+		if r.Method == http.MethodPut {
+			version, sku = "after", cfg.Node.SKUName
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Request: r,
+			Body: io.NopCloser(strings.NewReader(fmt.Sprintf(`{"properties":{"provisioningState":"Succeeded","eTag":%q,"hardware":{"vmSize":%q},"kubernetes":{"orchestratorVersion":"1.34.0"}}}`, version, sku))),
+		}, nil
+	}))
+	versions := &testSKUVersionStore{}
+	if err := EnsureMachineSKU(client, cfg, slog.Default(), versions).Do(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := versions.change; got != (SKUVersionChange{Before: "before", After: "after"}) {
+		t.Fatalf("unexpected SKU write receipt: %+v", got)
+	}
+}
+
+type testSKUVersionStore struct {
+	change SKUVersionChange
+	locked bool
+}
+
+func (s *testSKUVersionStore) WithMachineLock(_ context.Context, action func() error) error {
+	s.locked = true
+	defer func() { s.locked = false }()
+	return action()
+}
+
+func (s *testSKUVersionStore) RecordSKUVersion(change SKUVersionChange) error {
+	if !s.locked {
+		return errors.New("SKU write receipt recorded outside lock")
+	}
+	s.change = change
+	return nil
 }
 
 func TestARMMachineClientRetriesThrottledRequests(t *testing.T) {

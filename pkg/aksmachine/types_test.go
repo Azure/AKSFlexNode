@@ -9,8 +9,11 @@ import (
 type fakeMachineClient struct{}
 
 func (fakeMachineClient) Create(context.Context, GoalState) (*Machine, error) { return nil, nil }
-func (fakeMachineClient) Get(context.Context) (*Machine, error)               { return nil, nil }
-func (fakeMachineClient) PatchStatus(context.Context, Status) error           { return nil }
+func (fakeMachineClient) EnsureSKU(context.Context, string, string) (*Machine, error) {
+	return nil, nil
+}
+func (fakeMachineClient) Get(context.Context) (*Machine, error)     { return nil, nil }
+func (fakeMachineClient) PatchStatus(context.Context, Status) error { return nil }
 
 func TestFakeMachineClientImplementsInterface(t *testing.T) {
 	t.Parallel()
@@ -22,6 +25,7 @@ func TestGoalStateFromConfig(t *testing.T) {
 	t.Parallel()
 
 	cfg := testARMConfig(testClusterResourceID, "flex-node-1", "1.35.1")
+	cfg.Node.SKUName = " Edge-SKU.1 "
 	cfg.Node.MaxPods = 42
 	cfg.Node.Labels = map[string]string{
 		"workload": "flex",
@@ -40,6 +44,9 @@ func TestGoalStateFromConfig(t *testing.T) {
 	}
 	if goal.KubernetesVersion != "1.35.1" {
 		t.Fatalf("KubernetesVersion = %q, want 1.35.1", goal.KubernetesVersion)
+	}
+	if goal.SKUName != cfg.Node.SKUName {
+		t.Fatalf("SKUName = %q, want %q", goal.SKUName, cfg.Node.SKUName)
 	}
 	if goal.SettingsVersion != "" {
 		t.Fatalf("SettingsVersion = %q, want empty before Machine persistence", goal.SettingsVersion)

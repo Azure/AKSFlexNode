@@ -6,14 +6,17 @@ import (
 	"fmt"
 	"log/slog"
 
+	"github.com/Azure/AKSFlexNode/pkg/config"
 	"github.com/Azure/unbounded/pkg/agent/phases"
 )
 
 type ensureMachineTask struct {
-	machines MachineClient
-	goal     *GoalState
-	logger   *slog.Logger
-	require  bool
+	machines     MachineClient
+	goal         *GoalState
+	logger       *slog.Logger
+	require      bool
+	metadataOnly bool
+	versions     SKUVersionStore
 }
 
 // EnsureMachine returns a task that ensures this machine is registered in AKS.
@@ -25,29 +28,80 @@ func EnsureMachine(machines MachineClient, goal *GoalState, require bool, logger
 	return &ensureMachineTask{machines: machines, goal: goal, require: require, logger: logger}
 }
 
+// EnsureMachineSKU ensures an existing Machine has the configured host SKU.
+// It records a confirmed metadata-only write without claiming other settings were applied.
+func EnsureMachineSKU(machines MachineClient, cfg *config.Config, logger *slog.Logger, versions SKUVersionStore) phases.Task {
+	return &ensureMachineTask{
+		machines:     machines,
+		goal:         &GoalState{SKUName: cfg.Node.SKUName},
+		logger:       logger,
+		require:      cfg.Agent.RequireMachineRegistration != nil && *cfg.Agent.RequireMachineRegistration,
+		metadataOnly: true,
+		versions:     versions,
+	}
+}
+
 func (t *ensureMachineTask) Name() string { return "ensure-machine" }
 
 func (t *ensureMachineTask) Do(ctx context.Context) error {
+	if t.metadataOnly && t.goal.SKUName == "" {
+		return nil
+	}
+	if t.metadataOnly && t.versions != nil {
+		return t.versions.WithMachineLock(ctx, func() error { return t.ensure(ctx) })
+	}
+	return t.ensure(ctx)
+}
+
+func (t *ensureMachineTask) ensure(ctx context.Context) error {
 	remoteMachine, err := t.fetchRemoteMachine(ctx)
 	if err != nil {
 		return t.handleError("get machine", err)
 	}
 
-	switch {
-	case remoteMachine == nil:
-		remoteMachine, err = t.createRemoteMachineFromGoal(ctx)
-		if err != nil {
-			return t.handleError("create machine", err)
-		}
-	case machineGoalHasDrift(remoteMachine.Goal, *t.goal):
-		remoteMachine, err = t.updateRemoteMachineFromGoal(ctx, remoteMachine)
-		if err != nil {
+	if remoteMachine != nil && remoteMachine.Goal.SKUName != "" {
+		if err := validateInputSKU(remoteMachine.Goal.SKUName, t.goal.SKUName); err != nil {
 			return t.handleError("update machine", err)
 		}
+	}
+
+	operation := "update machine"
+	var previousVersion string
+	switch {
+	case remoteMachine == nil && t.metadataOnly:
+		t.logger.Info("machine not found, skipping SKU registration")
+		return nil
+	case remoteMachine == nil:
+		operation = "create machine"
+		desired := *t.goal
+		desired.SettingsVersion = ""
+		remoteMachine, err = t.machines.Create(ctx, desired)
+	case !t.metadataOnly && remoteMachine.Goal.KubernetesVersion != t.goal.KubernetesVersion:
+		t.logger.Info("updating registered machine from local bootstrap config",
+			"remoteKubernetesVersion", remoteMachine.Goal.KubernetesVersion, "localKubernetesVersion", t.goal.KubernetesVersion)
+		desired := *t.goal
+		desired.SettingsVersion = remoteMachine.Goal.SettingsVersion
+		remoteMachine, err = t.machines.Create(ctx, desired)
+	case t.goal.SKUName != "" && remoteMachine.Goal.SKUName == "":
+		previousVersion = remoteMachine.Goal.SettingsVersion
+		t.logger.Info("ensuring machine vmSize", "skuName", t.goal.SKUName)
+		remoteMachine, err = t.machines.EnsureSKU(ctx, t.goal.SKUName, remoteMachine.Goal.SettingsVersion)
 	default:
 		t.logger.Info("machine already registered, skipping")
 	}
-	t.applyGoalStateWithRemoteMachineSettingsVersion(remoteMachine)
+	if err != nil {
+		return t.handleError(operation, err)
+	}
+	if err := validateMachineForGoal(remoteMachine, *t.goal); err != nil {
+		return t.handleError(operation, err)
+	}
+	if !t.metadataOnly {
+		t.goal.SettingsVersion = remoteMachine.Goal.SettingsVersion
+	} else if t.versions != nil && previousVersion != "" && remoteMachine.skuWriteVersion != "" && remoteMachine.skuWriteVersion != previousVersion {
+		if err := t.versions.RecordSKUVersion(SKUVersionChange{Before: previousVersion, After: remoteMachine.skuWriteVersion}); err != nil {
+			return fmt.Errorf("record SKU settings version: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -66,53 +120,25 @@ func (t *ensureMachineTask) fetchRemoteMachine(ctx context.Context) (*Machine, e
 	return machine, nil
 }
 
-func (t *ensureMachineTask) createRemoteMachineFromGoal(ctx context.Context) (*Machine, error) {
-	machine, err := t.machines.Create(ctx, *t.goal)
-	if err != nil {
-		return nil, err
+func validateInputSKU(actual, input string) error {
+	if input != "" && actual != input {
+		return fmt.Errorf("AKS machine vmSize %q does not match input node.skuName %q", actual, input)
 	}
-	if err := validateMachineForGoal(machine, *t.goal); err != nil {
-		return nil, err
-	}
-	return machine, nil
-}
-
-func (t *ensureMachineTask) updateRemoteMachineFromGoal(ctx context.Context, current *Machine) (*Machine, error) {
-	t.logger.Info(
-		"updating registered machine from local bootstrap config",
-		"remoteKubernetesVersion", current.Goal.KubernetesVersion,
-		"localKubernetesVersion", t.goal.KubernetesVersion,
-	)
-	machine, err := t.machines.Create(ctx, *t.goal)
-	if err != nil {
-		return nil, err
-	}
-	if err := validateMachineForGoal(machine, *t.goal); err != nil {
-		return nil, err
-	}
-	return machine, nil
-}
-
-func (t *ensureMachineTask) applyGoalStateWithRemoteMachineSettingsVersion(machine *Machine) {
-	t.goal.SettingsVersion = machine.Goal.SettingsVersion
-}
-
-func machineGoalHasDrift(remote, desired GoalState) bool {
-	return remote.KubernetesVersion != desired.KubernetesVersion
+	return nil
 }
 
 func validateMachineForGoal(machine *Machine, goal GoalState) error {
 	if err := machine.Validate(); err != nil {
 		return fmt.Errorf("AKS returned an invalid machine: %w", err)
 	}
-	if machine.Goal.KubernetesVersion != goal.KubernetesVersion {
+	if goal.KubernetesVersion != "" && machine.Goal.KubernetesVersion != goal.KubernetesVersion {
 		return fmt.Errorf(
 			"AKS machine Kubernetes version %q does not match local bootstrap version %q",
 			machine.Goal.KubernetesVersion,
 			goal.KubernetesVersion,
 		)
 	}
-	return nil
+	return validateInputSKU(machine.Goal.SKUName, goal.SKUName)
 }
 
 func (t *ensureMachineTask) handleError(operation string, err error) error {

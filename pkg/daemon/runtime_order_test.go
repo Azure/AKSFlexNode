@@ -71,6 +71,10 @@ type recordingStateStore struct {
 	fail   bool
 }
 
+func (*recordingStateStore) WithMachineLock(_ context.Context, action func() error) error {
+	return action()
+}
+
 func (s *recordingStateStore) Load(context.Context) (*State, error) {
 	return s.state, nil
 }

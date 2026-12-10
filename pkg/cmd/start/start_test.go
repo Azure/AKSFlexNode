@@ -146,6 +146,12 @@ func (*bootstrapTestMachine) PatchStatus(context.Context, aksmachine.Status) err
 	return nil
 }
 
+func (m *bootstrapTestMachine) EnsureSKU(_ context.Context, skuName, _ string) (*aksmachine.Machine, error) {
+	m.remote.Goal.SKUName = skuName
+	m.remote.Goal.SettingsVersion = "etag-with-sku"
+	return m.remote, nil
+}
+
 type bootstrapTestStore struct {
 	state *daemon.State
 	saves int
@@ -236,7 +242,7 @@ func TestFreshBootstrapRegistersBeforeSavingAppliedState(t *testing.T) {
 				wantETag, wantCreates = "etag-registered", 0
 			}
 			log := slog.New(slog.DiscardHandler)
-			if err := registerBootstrap(t.Context(), log, cfg, machines, &goal, state, reapply); err != nil {
+			if err := registerBootstrap(t.Context(), log, cfg, machines, &goal, state, reapply, nil); err != nil {
 				t.Fatal(err)
 			}
 			worker := &bootstrapTestRuntime{}
@@ -293,7 +299,7 @@ func TestInstalledReapplyDoesNotContactOrRewriteMachine(t *testing.T) {
 		},
 	}
 	log := slog.New(slog.DiscardHandler)
-	if err := registerBootstrap(t.Context(), log, cfg, machines, &goal, state, reapply); err != nil {
+	if err := registerBootstrap(t.Context(), log, cfg, machines, &goal, state, reapply, nil); err != nil {
 		t.Fatal(err)
 	}
 	worker := &bootstrapTestRuntime{}
@@ -316,6 +322,29 @@ func TestInstalledReapplyDoesNotContactOrRewriteMachine(t *testing.T) {
 	}
 	if !reflect.DeepEqual(worker.events, []string{"recover", "restart"}) || worker.input.Node.Config != appliedConfig || state.AppliedSettingsVersion != "etag-applied" {
 		t.Fatalf("reapply did not retain installed worker: events=%v", worker.events)
+	}
+}
+
+func TestInstalledReapplyEnsuresOnlySKU(t *testing.T) {
+	t.Parallel()
+	cfg := bootstrapConfig(isolation.ModeNone)
+	cfg.Node.SKUName = "Edge"
+	applied := &daemon.State{
+		Isolation: isolation.ModeNone, ActiveMachine: "kube1", NodeConfig: config.ToAgentConfig(cfg, "kube1"),
+		AppliedKubernetesVersion: cfg.Components.Kubernetes, AppliedSettingsVersion: "etag-applied",
+	}
+	state, goal, reapply, err := selectBootstrap(cfg, applied)
+	if err != nil || !reapply {
+		t.Fatalf("select installed worker: reapply=%t, err=%v", reapply, err)
+	}
+	machines := &bootstrapTestMachine{remote: &aksmachine.Machine{Goal: aksmachine.GoalState{
+		KubernetesVersion: "1.36.0", SettingsVersion: "etag-pending",
+	}}}
+	if err := registerBootstrap(t.Context(), slog.Default(), cfg, machines, &goal, state, reapply, nil); err != nil {
+		t.Fatal(err)
+	}
+	if machines.gets != 1 || machines.creates != 0 || machines.remote.Goal.SKUName != "Edge" || state.AppliedSettingsVersion != "etag-applied" {
+		t.Fatalf("reapply: gets=%d creates=%d remote=%#v applied=%q", machines.gets, machines.creates, machines.remote.Goal, state.AppliedSettingsVersion)
 	}
 }
 

@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Add optional `node.skuName` to report the host SKU as the AKS Machine's `hardware.vmSize`. Restarting the daemon can set a missing SKU without changing Kubernetes settings or replacing a previously registered SKU.
+
 ## [0.5.0] - 2026-12-10
 
 ### Added
