@@ -114,8 +114,9 @@ func (m *Machine) Validate() error {
 // implementations of this interface.
 type MachineClient interface {
 	Create(ctx context.Context, desired GoalState) (*Machine, error)
-	// BackfillSKU writes only hardware.vmSize, conditional on the observed Machine version.
-	BackfillSKU(ctx context.Context, skuName, settingsVersion string) (*Machine, error)
+	// EnsureSKU writes only hardware.vmSize after the caller observes a missing SKU.
+	// The observed settings version guards against concurrent changes.
+	EnsureSKU(ctx context.Context, skuName, settingsVersion string) (*Machine, error)
 	Get(ctx context.Context) (*Machine, error)
 	PatchStatus(ctx context.Context, status Status) error
 }

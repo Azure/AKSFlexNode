@@ -147,7 +147,7 @@ func (f *fakeMachineClient) Create(context.Context, aksmachine.GoalState) (*aksm
 	return f.machine, nil
 }
 
-func (f *fakeMachineClient) BackfillSKU(_ context.Context, skuName, _ string) (*aksmachine.Machine, error) {
+func (f *fakeMachineClient) EnsureSKU(_ context.Context, skuName, _ string) (*aksmachine.Machine, error) {
 	f.machine.Goal.SKUName = skuName
 	return f.machine, nil
 }

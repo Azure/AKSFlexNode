@@ -9,7 +9,7 @@ import (
 type fakeMachineClient struct{}
 
 func (fakeMachineClient) Create(context.Context, GoalState) (*Machine, error) { return nil, nil }
-func (fakeMachineClient) BackfillSKU(context.Context, string, string) (*Machine, error) {
+func (fakeMachineClient) EnsureSKU(context.Context, string, string) (*Machine, error) {
 	return nil, nil
 }
 func (fakeMachineClient) Get(context.Context) (*Machine, error)     { return nil, nil }

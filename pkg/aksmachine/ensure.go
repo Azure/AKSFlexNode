@@ -27,8 +27,8 @@ func EnsureMachine(machines MachineClient, goal *GoalState, require bool, logger
 	return &ensureMachineTask{machines: machines, goal: goal, require: require, logger: logger}
 }
 
-// EnsureMachineSKU backfills an installed host's SKU without recreating a
-// deleted Machine, replaying bootstrap settings, or advancing applied state.
+// EnsureMachineSKU ensures an existing Machine has the configured host SKU.
+// It does not recreate a deleted Machine, replay bootstrap settings, or advance applied state.
 func EnsureMachineSKU(machines MachineClient, cfg *config.Config, logger *slog.Logger) phases.Task {
 	return &ensureMachineTask{
 		machines:     machines,
@@ -59,7 +59,7 @@ func (t *ensureMachineTask) Do(ctx context.Context) error {
 	operation := "update machine"
 	switch {
 	case remoteMachine == nil && t.metadataOnly:
-		t.logger.Info("machine not found, skipping SKU backfill")
+		t.logger.Info("machine not found, skipping SKU registration")
 		return nil
 	case remoteMachine == nil:
 		operation = "create machine"
@@ -69,8 +69,8 @@ func (t *ensureMachineTask) Do(ctx context.Context) error {
 			"remoteKubernetesVersion", remoteMachine.Goal.KubernetesVersion, "localKubernetesVersion", t.goal.KubernetesVersion)
 		remoteMachine, err = t.machines.Create(ctx, *t.goal)
 	case t.goal.SKUName != "" && remoteMachine.Goal.SKUName == "":
-		t.logger.Info("backfilling machine vmSize", "skuName", t.goal.SKUName)
-		remoteMachine, err = t.machines.BackfillSKU(ctx, t.goal.SKUName, remoteMachine.Goal.SettingsVersion)
+		t.logger.Info("ensuring machine vmSize", "skuName", t.goal.SKUName)
+		remoteMachine, err = t.machines.EnsureSKU(ctx, t.goal.SKUName, remoteMachine.Goal.SettingsVersion)
 	default:
 		t.logger.Info("machine already registered, skipping")
 	}

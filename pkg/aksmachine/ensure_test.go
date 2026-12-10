@@ -223,8 +223,8 @@ func TestEnsureMachineSKUConflictPrecedesVersionUpdate(t *testing.T) {
 			if !tt.require && (err != nil || !strings.Contains(logs.String(), "vmSize")) {
 				t.Fatalf("expected logged conflict, got err=%v logs=%s", err, &logs)
 			}
-			if client.createCalls != 0 || client.backfills != 0 || goal.SettingsVersion != "" {
-				t.Fatalf("conflict wrote a Machine or adopted settings: creates=%d backfills=%d goal=%#v", client.createCalls, client.backfills, goal)
+			if client.createCalls != 0 || client.skuWrites != 0 || goal.SettingsVersion != "" {
+				t.Fatalf("conflict wrote a Machine or adopted settings: creates=%d skuWrites=%d goal=%#v", client.createCalls, client.skuWrites, goal)
 			}
 		})
 	}
@@ -240,7 +240,7 @@ func TestInstalledMachineSKU(t *testing.T) {
 		missing     bool
 		wantUpdates int
 	}{
-		{name: "backfill once", configured: "Edge", wantUpdates: 1},
+		{name: "set missing SKU once", configured: "Edge", wantUpdates: 1},
 		{name: "equal", configured: "Edge", remote: "Edge"},
 		{name: "omitted keeps remote", remote: "Edge"},
 		{name: "do not recreate deleted machine", configured: "Edge", missing: true},
@@ -259,8 +259,8 @@ func TestInstalledMachineSKU(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if client.backfills != tt.wantUpdates || client.createCalls != 0 {
-				t.Fatalf("backfills=%d creates=%d; want %d metadata-only updates", client.backfills, client.createCalls, tt.wantUpdates)
+			if client.skuWrites != tt.wantUpdates || client.createCalls != 0 {
+				t.Fatalf("skuWrites=%d creates=%d; want %d metadata-only updates", client.skuWrites, client.createCalls, tt.wantUpdates)
 			}
 		})
 	}
@@ -339,7 +339,7 @@ type ensureMachineClient struct {
 	getErr       error
 	createErr    error
 	createCalls  int
-	backfills    int
+	skuWrites    int
 	createdGoal  GoalState
 }
 
@@ -369,8 +369,8 @@ func (c *ensureMachineClient) PatchStatus(context.Context, Status) error {
 	return nil
 }
 
-func (c *ensureMachineClient) BackfillSKU(_ context.Context, skuName, _ string) (*Machine, error) {
-	c.backfills++
+func (c *ensureMachineClient) EnsureSKU(_ context.Context, skuName, _ string) (*Machine, error) {
+	c.skuWrites++
 	c.machine.Goal.SKUName = skuName
 	return c.machine, nil
 }

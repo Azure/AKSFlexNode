@@ -214,7 +214,7 @@ func TestARMMachineSKURegistration(t *testing.T) {
 	}{
 		{name: "create without hardware"},
 		{name: "create with exact SKU", configured: sku},
-		{name: "backfill hardware only", configured: sku, existing: true},
+		{name: "ensure missing SKU without Kubernetes settings", configured: sku, existing: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -232,7 +232,7 @@ func TestARMMachineSKURegistration(t *testing.T) {
 					puts++
 					// The SDK's transport receives raw (lowercase) header keys.
 					if tt.existing && strings.Join(r.Header["if-match"], ",") != "etag-0" {
-						t.Errorf("backfill if-match = %q, want observed etag-0", r.Header["if-match"])
+						t.Errorf("SKU request if-match = %q, want observed etag-0", r.Header["if-match"])
 					}
 					var body map[string]any
 					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {

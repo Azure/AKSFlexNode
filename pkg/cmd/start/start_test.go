@@ -146,9 +146,9 @@ func (*bootstrapTestMachine) PatchStatus(context.Context, aksmachine.Status) err
 	return nil
 }
 
-func (m *bootstrapTestMachine) BackfillSKU(_ context.Context, skuName, _ string) (*aksmachine.Machine, error) {
+func (m *bootstrapTestMachine) EnsureSKU(_ context.Context, skuName, _ string) (*aksmachine.Machine, error) {
 	m.remote.Goal.SKUName = skuName
-	m.remote.Goal.SettingsVersion = "etag-backfilled"
+	m.remote.Goal.SettingsVersion = "etag-with-sku"
 	return m.remote, nil
 }
 
@@ -325,7 +325,7 @@ func TestInstalledReapplyDoesNotContactOrRewriteMachine(t *testing.T) {
 	}
 }
 
-func TestInstalledReapplyBackfillsOnlySKU(t *testing.T) {
+func TestInstalledReapplyEnsuresOnlySKU(t *testing.T) {
 	t.Parallel()
 	cfg := bootstrapConfig(isolation.ModeNone)
 	cfg.Node.SKUName = "Edge"

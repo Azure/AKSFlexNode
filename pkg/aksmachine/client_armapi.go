@@ -66,7 +66,7 @@ func (c *armMachineClient) Create(ctx context.Context, desired GoalState) (*Mach
 	return c.put(ctx, desired, nil)
 }
 
-func (c *armMachineClient) BackfillSKU(ctx context.Context, skuName, settingsVersion string) (*Machine, error) {
+func (c *armMachineClient) EnsureSKU(ctx context.Context, skuName, settingsVersion string) (*Machine, error) {
 	return c.put(ctx, GoalState{SKUName: skuName}, &settingsVersion)
 }
 
