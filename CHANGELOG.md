@@ -10,9 +10,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Support untyped, Kubernetes-version-dependent `node.kubelet.experimentalSettings` fields, including image-pull concurrency settings, while retaining precedence for existing typed settings ([#483](https://github.com/Azure/AKSFlexNode/issues/483)).
 - Add `node.kubelet.configDir` to load kubelet configuration drop-ins from an absolute path inside the worker. Kubelet applies these files after the generated configuration, so they can override its values ([#484](https://github.com/Azure/AKSFlexNode/pull/484)).
+- Support Unbounded managed ACR authentication on Flex workers. The agent runs Unbounded's registry-auth reconciler, which configures the stock ACR kubelet credential provider when the Unbounded operator publishes a managed policy, restarts the kubelet at the node's turn in a fleet-wide restart window, and reports the result in labels on the node. Registry-auth passes never overlap repaves or machine operations, and a worker start or restart triggers one at once, so the provider is back within seconds of a repave or NodeReboot. It needs no Unbounded Machine; Unbounded grants the `aks-flex-node-daemons` group read access to the published policy, and clusters without Unbounded are unaffected ([#493](https://github.com/Azure/AKSFlexNode/pull/493)).
 
 ### Changed
 
+- Update the embedded Unbounded SDK to `v0.29.0`, using the released managed ACR registry-auth controller. HostSoftReboot operations must name an explicit `machineRef`; selector-only parents are not executed by the agent. Accepted operations report `Pending` while waiting to start ([#493](https://github.com/Azure/AKSFlexNode/pull/493)).
 - Enable kubelet serving certificate rotation by default. Kubelet requests a cluster-signed serving certificate; the cluster must approve and sign the request. Existing nodes pick up the default when the agent regenerates their kubelet configuration, not on an agent-only upgrade ([#485](https://github.com/Azure/AKSFlexNode/pull/485)).
 
 ## [0.4.0] - 2026-11-20

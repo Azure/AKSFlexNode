@@ -100,7 +100,7 @@ func newTestSoftHandler(
 	t.Helper()
 
 	target := flexHostSoftRebootTarget{machineName: "machine1", nodeName: "node1"}
-	handler, err := agentdaemon.NewHostSoftRebootHandler(c, reader, discardLogger(), target, host, stopping)
+	handler, err := agentdaemon.NewHostSoftRebootHandler(c, reader, discardLogger(), target, host, stopping, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -324,8 +324,8 @@ func TestHostSoftRebootActivationLockContention(t *testing.T) {
 	if h.handlers.gate.stopping.Load() {
 		t.Fatal("lock contention stopped admission")
 	}
-	if phase := getSoftOperation(t, c, "soft").Status.Phase; phase != "" {
-		t.Fatalf("lock contention changed phase to %s", phase)
+	if phase := getSoftOperation(t, c, "soft").Status.Phase; phase != machinav1alpha3.OperationPhasePending {
+		t.Fatalf("lock contention phase = %s, want Pending", phase)
 	}
 }
 
@@ -365,10 +365,26 @@ func TestHostSoftRebootUsesDirectReaderForBlockersAndSelectors(t *testing.T) {
 	}
 	api := softClient(soft, oob, apiNode)
 	cached := softClient(soft.DeepCopy(), cachedNode)
-	// Use a stale read client with writes forwarded to the API client.
+	// Keep Node and list reads stale while status updates read their own writes.
 	writer := &staleReadClient{Client: api, stale: cached}
 	h := newSoftHarness(t, writer, api)
 	result, err := h.reconciler.ReconcileMachineOperation(t.Context(), "soft")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.RequeueAfter != 0 || h.calls != 0 {
+		t.Fatalf("selector-only operation ran: requeue = %v, reboot calls = %d", result.RequeueAfter, h.calls)
+	}
+
+	// The controller resolves selector parents into explicit per-machine operations.
+	for _, op := range []*machinav1alpha3.MachineOperation{soft, oob} {
+		op.Spec.MachineRef = "machine1"
+		op.Spec.MachineSelector = nil
+		if err := api.Update(t.Context(), op); err != nil {
+			t.Fatal(err)
+		}
+	}
+	result, err = h.reconciler.ReconcileMachineOperation(t.Context(), "soft")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -394,6 +410,9 @@ func (c *staleReadClient) Get(
 	obj client.Object,
 	opts ...client.GetOption,
 ) error {
+	if _, ok := obj.(*machinav1alpha3.MachineOperation); ok {
+		return c.Client.Get(ctx, key, obj, opts...)
+	}
 	return c.stale.Get(ctx, key, obj, opts...)
 }
 
@@ -586,10 +605,6 @@ func TestHostSoftRebootConsumerWiring(t *testing.T) {
 			t.Parallel()
 
 			op := softOperation("soft")
-			op.Spec.MachineRef = ""
-			op.Spec.MachineSelector = &metav1.LabelSelector{
-				MatchLabels: map[string]string{"rack": "a"},
-			}
 			node := &corev1.Node{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:   "node1",
