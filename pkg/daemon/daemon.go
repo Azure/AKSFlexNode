@@ -67,7 +67,7 @@ func Run(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("create AKS machine client: %w", err)
 	}
-	if err := aksmachine.EnsureMachineSKU(machines, cfg, log, store.RecordSKUVersion).Do(ctx); err != nil {
+	if err := aksmachine.EnsureMachineSKU(machines, cfg, log, store).Do(ctx); err != nil {
 		return err
 	}
 	nodeName := cfg.Agent.NodeName

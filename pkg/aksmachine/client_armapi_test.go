@@ -292,16 +292,32 @@ func TestInstalledSKURecordsConditionalPUTVersion(t *testing.T) {
 			Body: io.NopCloser(strings.NewReader(fmt.Sprintf(`{"properties":{"provisioningState":"Succeeded","eTag":%q,"hardware":{"vmSize":%q},"kubernetes":{"orchestratorVersion":"1.34.0"}}}`, version, sku))),
 		}, nil
 	}))
-	var got SKUVersionChange
-	if err := EnsureMachineSKU(client, cfg, slog.Default(), func(change SKUVersionChange) error {
-		got = change
-		return nil
-	}).Do(t.Context()); err != nil {
+	versions := &testSKUVersionStore{}
+	if err := EnsureMachineSKU(client, cfg, slog.Default(), versions).Do(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if got != (SKUVersionChange{Before: "before", After: "after"}) {
+	if got := versions.change; got != (SKUVersionChange{Before: "before", After: "after"}) {
 		t.Fatalf("unexpected SKU write receipt: %+v", got)
 	}
+}
+
+type testSKUVersionStore struct {
+	change SKUVersionChange
+	locked bool
+}
+
+func (s *testSKUVersionStore) WithMachineLock(_ context.Context, action func() error) error {
+	s.locked = true
+	defer func() { s.locked = false }()
+	return action()
+}
+
+func (s *testSKUVersionStore) RecordSKUVersion(change SKUVersionChange) error {
+	if !s.locked {
+		return errors.New("SKU write receipt recorded outside lock")
+	}
+	s.change = change
+	return nil
 }
 
 func TestARMMachineClientRetriesThrottledRequests(t *testing.T) {

@@ -102,7 +102,7 @@ func runStart(ctx context.Context, cfg *config.Config) error {
 		}
 	}
 	start := time.Now()
-	if err := registerConfiguredMachine(ctx, logger, cfg, &goal, state, reapply, stateStore.RecordSKUVersion); err != nil {
+	if err := registerConfiguredMachine(ctx, logger, cfg, &goal, state, reapply, stateStore); err != nil {
 		return err
 	}
 
@@ -165,7 +165,7 @@ func selectBootstrap(cfg *config.Config, applied *daemon.State) (*daemon.State, 
 	return state, goal, false, nil
 }
 
-func registerConfiguredMachine(ctx context.Context, log *slog.Logger, cfg *config.Config, goal *aksmachine.GoalState, state *daemon.State, reapply bool, record func(aksmachine.SKUVersionChange) error) error {
+func registerConfiguredMachine(ctx context.Context, log *slog.Logger, cfg *config.Config, goal *aksmachine.GoalState, state *daemon.State, reapply bool, versions aksmachine.SKUVersionStore) error {
 	if reapply && cfg.Node.SKUName == "" {
 		return nil
 	}
@@ -177,7 +177,7 @@ func registerConfiguredMachine(ctx context.Context, log *slog.Logger, cfg *confi
 		}
 		return fmt.Errorf("create AKS machine client: %w", err)
 	}
-	return registerBootstrap(ctx, log, cfg, machines, goal, state, reapply, record)
+	return registerBootstrap(ctx, log, cfg, machines, goal, state, reapply, versions)
 }
 
 func registrationClient(cfg *config.Config, log *slog.Logger, reapply bool) (aksmachine.MachineClient, error) {
@@ -195,10 +195,10 @@ func registrationClient(cfg *config.Config, log *slog.Logger, reapply bool) (aks
 	return aksmachine.NewMachineClient(cfg, log, opts)
 }
 
-func registerBootstrap(ctx context.Context, log *slog.Logger, cfg *config.Config, machines aksmachine.MachineClient, goal *aksmachine.GoalState, state *daemon.State, reapply bool, record func(aksmachine.SKUVersionChange) error) error {
+func registerBootstrap(ctx context.Context, log *slog.Logger, cfg *config.Config, machines aksmachine.MachineClient, goal *aksmachine.GoalState, state *daemon.State, reapply bool, versions aksmachine.SKUVersionStore) error {
 	if reapply {
 		// The caller's bootstrap goal is not authoritative for an installed worker.
-		return aksmachine.EnsureMachineSKU(machines, cfg, log, record).Do(ctx)
+		return aksmachine.EnsureMachineSKU(machines, cfg, log, versions).Do(ctx)
 	}
 	required := cfg.Agent.RequireMachineRegistration != nil && *cfg.Agent.RequireMachineRegistration
 	if err := phases.ExecuteTask(ctx, log, aksmachine.EnsureMachine(machines, goal, required, log)); err != nil {

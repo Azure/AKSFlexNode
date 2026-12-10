@@ -11,6 +11,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
+
+	"golang.org/x/sys/unix"
+	"k8s.io/apimachinery/pkg/util/wait"
 
 	"github.com/Azure/AKSFlexNode/pkg/aksmachine"
 	"github.com/Azure/AKSFlexNode/pkg/config"
@@ -172,6 +176,30 @@ func (s *fileStateStore) Load(context.Context) (*State, error) {
 }
 
 func (s *fileStateStore) skuVersionPath() string { return s.path + ".sku-version" }
+
+// WithMachineLock is shared by start reapply and the running daemon. The
+// lock file stays in place: unlinking a held flock would allow a second owner.
+func (s *fileStateStore) WithMachineLock(ctx context.Context, action func() error) (err error) {
+	if err := os.MkdirAll(filepath.Dir(s.path), 0o750); err != nil {
+		return fmt.Errorf("create machine lock directory: %w", err)
+	}
+	file, err := os.OpenFile(filepath.Clean(s.path+".lock"), os.O_CREATE|os.O_RDWR, stateFileMode)
+	if err != nil {
+		return fmt.Errorf("open machine lock: %w", err)
+	}
+	defer func() { err = errors.Join(err, file.Close()) }()
+	err = wait.PollUntilContextCancel(ctx, 100*time.Millisecond, true, func(context.Context) (bool, error) {
+		err := unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EINTR) {
+			return false, nil
+		}
+		return err == nil, err
+	})
+	if err != nil {
+		return fmt.Errorf("acquire machine lock: %w", err)
+	}
+	return action()
+}
 
 func (s *fileStateStore) RecordSKUVersion(change aksmachine.SKUVersionChange) error {
 	data, err := json.Marshal(change)

@@ -115,6 +115,13 @@ type SKUVersionChange struct {
 	After  string `json:"after"`
 }
 
+// SKUVersionStore serializes a SKU write and its local receipt with the
+// daemon's reads of the corresponding Machine and applied settings.
+type SKUVersionStore interface {
+	WithMachineLock(context.Context, func() error) error
+	RecordSKUVersion(SKUVersionChange) error
+}
+
 // Validate verifies that a Machine returned by AKS contains a goal suitable
 // for bootstrap or reconciliation.
 func (m *Machine) Validate() error {

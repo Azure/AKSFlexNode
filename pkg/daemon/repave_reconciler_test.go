@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -44,6 +46,45 @@ func TestRepaveReconcilerApplyGoalState(t *testing.T) {
 	}
 	if got := machines.status.ProvisioningState; got != aksmachine.ProvisioningStateSucceeded {
 		t.Fatalf("status = %s", got)
+	}
+}
+
+func TestReconcileWaitsForSKUWriteReceipt(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "state.json")
+	writer, err := newFileStateStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := newFileStateStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Save(t.Context(), &State{AppliedSettingsVersion: "before", ActiveMachine: "kube1"}); err != nil {
+		t.Fatal(err)
+	}
+	machines := &fakeMachineClient{machine: &aksmachine.Machine{Goal: aksmachine.GoalState{
+		SettingsVersion: "after", KubernetesVersion: "1.34.0",
+	}}}
+	worker := &fakeWorkerRuntime{}
+	r := newTestRepaveReconciler(t, machines, fakeClient(), worker)
+	r.state = reader
+	if err := writer.WithMachineLock(t.Context(), func() error {
+		// The RP has committed the new ETag but start has not stored the receipt.
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		if err := r.reconcileOnce(ctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("reconcile saw an incomplete SKU transition: %v", err)
+		}
+		return writer.RecordSKUVersion(aksmachine.SKUVersionChange{Before: "before", After: "after"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.reconcileOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if worker.applied || machines.status.ObservedSettingsVersion != "after" {
+		t.Fatalf("repave=%v, observed=%q", worker.applied, machines.status.ObservedSettingsVersion)
 	}
 }
 
@@ -179,6 +220,10 @@ type fakeWorkerRuntime struct {
 
 func (f *fakeWorkerRuntime) Load(context.Context) (*State, error) {
 	return f.state, f.err
+}
+
+func (*fakeWorkerRuntime) WithMachineLock(_ context.Context, action func() error) error {
+	return action()
 }
 
 func (f *fakeWorkerRuntime) Save(_ context.Context, state *State) error {
