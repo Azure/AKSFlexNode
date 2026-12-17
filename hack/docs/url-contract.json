@@ -583,7 +583,8 @@
         "add-the-local-vm",
         "aks-flex-node-dev-lab",
         "debug-and-clean-up",
-        "quick-start"
+        "quick-start",
+        "ssh-from-corpnet"
       ]
     },
     {

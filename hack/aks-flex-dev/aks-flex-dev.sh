@@ -10,9 +10,13 @@ aks-flex-dev.sh check [--with-local]  Check tools, subscription and gallery acce
                 add-local             Add/resume the QEMU node
                 stop-local            Stop QEMU, keeping its disk and the Azure lab
                 ssh azure|local [cmd] Open a shell or run a command as core
-                allow-ssh             Update the Azure SSH source IP
+                allow-ssh             Refresh or change the Azure SSH rule
                 status                Show nodes, sites and SSH endpoints
                 down                  Delete this lab, including its dedicated resource group
+
+SSH source for check, up, add-local and allow-ssh (remembered after applying):
+  --corpnet   CorpNetPublic service tag, without a public IP lookup
+  --my-ip     SSH_SOURCE_IP or your detected public IPv4 address (default)
 EOF
 }
 die() { echo "Error: $*" >&2; exit 1; }
@@ -22,16 +26,31 @@ trap 'echo "Failed: $phase (line $LINENO). Fix the error and rerun; see README.m
 
 cmd=${1:-help}
 with_local=false
+ssh_mode=
 case "$cmd" in
-    check|up) case ${2:-} in --with-local) with_local=true;; '') ;; *) die 'Expected --with-local';; esac ;;
-    add-local) with_local=true ;;
+    check|up|add-local|allow-ssh)
+        if [[ $cmd == add-local ]]; then with_local=true; fi
+        for arg in "${@:2}"; do
+            case "$arg" in
+                --with-local)
+                    [[ $cmd == up || $cmd == check ]] || die "Unexpected --with-local for $cmd"
+                    with_local=true ;;
+                --corpnet|--my-ip)
+                    [[ ! $ssh_mode ]] || die 'Choose one SSH source: --corpnet or --my-ip'
+                    ssh_mode=$arg ;;
+                *) die "Unexpected option for $cmd (see --help)" ;;
+            esac
+        done ;;
     ssh) [[ ${2:-} == azure || ${2:-} == local ]] || die 'Specify ssh azure or ssh local' ;;
-    allow-ssh|status|stop-local|down) [[ $# == 1 ]] || die "Unexpected arguments for $cmd" ;;
+    status|stop-local|down) [[ $# == 1 ]] || die "Unexpected arguments for $cmd" ;;
     help|-h|--help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
 esac
 
 state=$(cd -- "$(dirname -- "$0")" && pwd)/.aks-flex-dev
+if [[ ! $ssh_mode ]]; then
+    if [[ -e $state/corpnet ]]; then ssh_mode=--corpnet; else ssh_mode=--my-ip; fi
+fi
 export KUBECONFIG=$state/kubeconfig
 key=$state/id_rsa
 raw=https://raw.githubusercontent.com/Azure/AKSFlexNode/v0.5.0
@@ -118,7 +137,7 @@ check() {
     version=$(query sig image-version show-shared --location "$region" --gallery-unique-name "$gallery" \
         --gallery-image-definition acl-1es-eval --gallery-image-version "$version" --query name)
     [[ $version =~ ^[0-9.]+$ ]] || die 'Could not resolve the ACL gallery image'
-    echo "Azure Container Linux $version; AKS $cluster; pool $pool"
+    echo "Azure Container Linux $version; AKS $cluster; pool $pool; SSH $ssh_mode"
     group_exists
     if [[ $exists == false && -e $KUBECONFIG ]]; then die 'Lab group disappeared. Run down to clear stale local state.'; fi
     if $with_local; then
@@ -241,11 +260,17 @@ EOF
 }
 
 allow_ssh() {
-    local ip=${SSH_SOURCE_IP:-$(curl -4fsS --max-time 15 https://api.ipify.org)}
-    [[ $ip =~ ^[0-9]+(\.[0-9]+){3}$ ]] || die 'Set SSH_SOURCE_IP to your public IPv4 address'
-    step "Allowing SSH from $ip/32"
+    local source=CorpNetPublic
+    if [[ $ssh_mode == --my-ip ]]; then
+        source=${SSH_SOURCE_IP:-$(curl -4fsS --max-time 15 https://api.ipify.org)}
+        [[ $source =~ ^[0-9]+(\.[0-9]+){3}$ ]] || die 'Set SSH_SOURCE_IP to your public IPv4 address'
+        source+=/32
+    fi
+    step "Allowing SSH from $source"
     azlab network nsg rule create -g "$rg" --nsg-name flex-ssh -n dev-ssh --priority 110 \
-        --direction Inbound --protocol Tcp --access Allow --source-address-prefixes "$ip/32" --destination-port-ranges 22 -o none
+        --direction Inbound --protocol Tcp --access Allow --source-address-prefixes "$source" --destination-port-ranges 22 -o none
+    # A rejected rule update must leave the previous preference intact.
+    if [[ $ssh_mode == --corpnet ]]; then touch "$state/corpnet"; else rm -f "$state/corpnet"; fi
 }
 
 azure_up() {
@@ -449,7 +474,7 @@ PY
 }
 
 status() {
-    echo "Region: $region   Group: $rg   Cluster: $cluster   ACL: $version"
+    echo "Region: $region   Group: $rg   Cluster: $cluster   ACL: $version   SSH: $ssh_mode"
     echo "export KUBECONFIG='$KUBECONFIG'"
     if [[ -s $state/azure.ip ]]; then echo "SSH: $0 ssh azure (core@$(cat "$state/azure.ip"))"; fi
     if [[ -e $state/local.qcow2 ]]; then echo "SSH: $0 ssh local (core@$local_ip:$local_port)"; fi

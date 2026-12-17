@@ -44,6 +44,23 @@ Share only the script and README. `ACL_GALLERY` is saved on the first `up`.
 To try a local agent build, set `AGENT_BINARY` to a static Linux amd64 executable
 before joining. Rerunning `up` skips active agents; it doesn't upgrade them.
 
+### SSH from CorpNet
+
+By default, the lab allows TCP 22 from your public IPv4 address (`SSH_SOURCE_IP`
+or `api.ipify.org`). Use `./aks-flex-dev.sh up --corpnet` to allow the Azure
+`CorpNetPublic` service tag instead. This skips IP discovery and keeps the VM's
+public endpoint. You can also combine `--corpnet` with `--with-local`.
+
+Change the existing rule without reprovisioning:
+
+```bash
+./aks-flex-dev.sh allow-ssh --corpnet  # replace the /32 with CorpNetPublic
+./aks-flex-dev.sh allow-ssh --my-ip    # switch back to a single IP
+```
+
+`status` shows the saved mode. `up`, `add-local` and `allow-ssh` reuse it until
+you switch back. A rejected tag never falls back to a public IP rule.
+
 ## Add the local VM
 
 You need Python 3.10+, KVM, QEMU x86 with user networking, `qemu-img`, `qemu-nbd`,
@@ -85,8 +102,7 @@ kubectl delete pod flex-smoke
 ./aks-flex-dev.sh down          # stops QEMU, deletes the tagged group and all local lab state
 ```
 
-- **SSH:** `allow-ssh` refreshes the Azure SSH rule after an IP change. It uses
-  `api.ipify.org` unless you set `SSH_SOURCE_IP` to your public IPv4 address.
+- **SSH:** `allow-ssh` refreshes the Azure SSH rule after an IP change.
   If direct SSH times out during `up`, the script remembers to use a temporary AKS
   pod for private SSH until `allow-ssh` runs. Force this route with
   `SSH_VIA_AKS=1 ./aks-flex-dev.sh ssh azure`. The pod exits after two hours at most.
