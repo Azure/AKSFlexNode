@@ -2,7 +2,8 @@
 
 Bring up a public AKS cluster with Microsoft Entra ID and an **Azure Container Linux (ACL)** VM in one VNet.
 Optionally join a second ACL VM running locally to the **same FlexNodes pool**.
-Both use the same gallery build and `core` SSH account. ACL support is experimental.
+Both use the same gallery build and `core` SSH account. The Azure VM uses its own
+managed identity; the QEMU VM uses Azure Arc. ACL support is experimental.
 
 ```text
 AKS system node ── Azure Flex VM      (two billable Azure VMs)
@@ -93,35 +94,35 @@ you switch back. A rejected tag never falls back to a public IP rule.
 ## Add the local VM
 
 You need Python 3.10+, KVM, QEMU x86 with user networking, `qemu-img`, `qemu-nbd`,
-OVMF, OpenSSL, free loopback ports 2222 and 8299, and permission to create and
-export a temporary disk. Select the lab subscription with `az account set` first.
-By default `add-local` creates a single-tenant Entra app and service principal
-with a 90-day RSA certificate. This requires Microsoft Graph access and permission
-to create both objects. `check` checks read access without creating an identity.
+OVMF, `rpm2cpio` and free loopback ports 2222 and 8299. The first run exports
+the ACL image through a temporary Azure disk. You need disk export and Azure
+Connected Machine onboarding permissions, plus `Microsoft.HybridCompute`,
+`Microsoft.GuestConfiguration` and `Microsoft.HybridConnectivity` registered.
 
 ```bash
 ./aks-flex-dev.sh check --with-local
 ./aks-flex-dev.sh add-local     # or start both from scratch with: ./aks-flex-dev.sh up --with-local
+./aks-flex-dev.sh status
 ./aks-flex-dev.sh ssh local
 ```
 
-The private PEM stays in `.aks-flex-dev/` and a root-only copy goes to the guest
-over SSH. Reruns reuse the identity. `down` deletes the lab-created application
-and its home-tenant principal; keep Graph access for cleanup. Both VMs need a
-`Succeeded` ARM Machine in the Flex pool as well as a `Ready` Kubernetes Node.
+`add-local` connects the guest to Azure Arc using your workstation's Azure CLI
+sign-in. The short-lived ARM credential travels over SSH to a temporary root-only
+config in `/run`. Arc manages the guest's ongoing identity. No app registration,
+Graph sign-in or client secret is needed. Only the Flex Node Agent Role on the
+pool is granted. Both FlexNodes must be `Ready` with `Succeeded` ARM Machines.
 
-**Existing identity:** If Graph access or app creation is restricted, set
-`LOCAL_CLIENT_ID` and `LOCAL_CERT_FILE` (PEM certificate and private key) or
-`LOCAL_SECRET_FILE` (raw secret) before the first `add-local`. Use files with mode
-`0600`. Supply `LOCAL_PRINCIPAL_ID` (service principal object ID) to skip the Graph
-lookup. Reuse those settings on reruns. The script grants only the Flex Node Agent
-Role at pool scope and never deletes an external identity.
+**Experimental Arc installation:** ACL's `/usr` is read-only. The script verifies
+the pinned Azure Linux Arc 1.71 RPM, extracts its `/opt` and `/var` files and
+installs the packaged systemd units under `/etc`. This is a lab install outside
+the RPM database. To inspect it, run `sudo /opt/azcmagent/bin/azcmagent show`
+in the guest. `down` disconnects a running, reachable guest before removing the
+dedicated resource group (including its Arc resource) and local state.
 
 `start-local` boots just the VM for SSH in an existing lab. Use `add-local` to
 finish a pending join. QEMU defaults to `LOCAL_CPUS=4` and `LOCAL_MEMORY_MB=4096`.
-After a workstation reboot, rerun `add-local` to reuse the disk. To rebuild a broken guest, run
-`./aks-flex-dev.sh stop-local`, remove only `.aks-flex-dev/local.qcow2`, then run
-`add-local` again. This discards the guest's data but keeps the cached image and Azure lab.
+After a workstation reboot, rerun `add-local` to reuse the disk and Arc identity.
+`stop-local` stops only QEMU. Keep its disk until the Arc machine is disconnected.
 
 ## Debug and clean up
 
@@ -131,6 +132,7 @@ kubectl get nodes -o wide -L unbounded-cloud.io/site
 kubectl -n unbounded-system get pods -o wide
 ./aks-flex-dev.sh ssh azure 'sudo journalctl -u aks-flex-node-agent -n 50 --no-pager'
 ./aks-flex-dev.sh ssh local 'sudo systemctl status aks-flex-node-agent'
+./aks-flex-dev.sh ssh local 'sudo systemctl status himdsd'
 
 # Test pod DNS and the kubelet logs callback; try flex-local-01 too.
 node=flex-azure-01
@@ -153,4 +155,5 @@ kubectl delete pod flex-smoke
 - **Networking:** avoid overlaps with `10.81.0.0/16`, `10.83.0.0/16`, `10.84.0.0/16`,
   `10.85.0.0/16` and `192.168.111.0/24`. If `kubectl logs` or `exec` stalls on a
   local pod, check `kubectl get gatewaypool flex-gw -o yaml` and UDP 51820–51899
-  from your network to the gateway, including Azure subnet security rules.
+  from your network to the gateway, including Azure subnet security rules. The
+  tunnel MTU is 1280 to accommodate a 1360-byte workstation path.

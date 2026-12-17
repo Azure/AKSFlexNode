@@ -7,15 +7,15 @@ usage() {
     cat <<'EOF'
 aks-flex-dev.sh check [--with-local]  Check tools, subscription and gallery access
                 up [--with-local]     Create or resume the lab
-                add-local             Join QEMU with a pool-scoped Entra identity
+                add-local             Join QEMU with an Azure Arc managed identity
                 start-local           Boot just the local VM for SSH (no new join)
                 upgrade azure|local|all SOURCE
                                       Switch running agents in place
                 stop-local            Stop QEMU, keeping its disk and the Azure lab
                 ssh azure|local [cmd] Open a shell or run a command as core
                 allow-ssh             Refresh or change the Azure SSH rule
-                status                Show nodes, sites and SSH endpoints
-                down                  Remove lab, group and lab-created Entra app
+                status                Show nodes, sites, Arc status and SSH endpoints
+                down                  Remove the lab, including its group and Arc machine
 
 Choose one agent source for check/up/add-local (default: v0.5.0), required for upgrade:
   --version TAG|latest   Published AKSFlexNode release
@@ -120,8 +120,11 @@ done
 image=/SharedGalleries/$gallery/Images/acl-1es-eval
 aks_id=/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.ContainerService/managedClusters/$cluster
 scope=$aks_id/agentPools/$pool
-app_name=aks-flex-dev-$owner
-local_pem=$state/local-agent.pem
+arc_id=/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.HybridCompute/machines/$guest
+arc_bin=/opt/azcmagent/bin/azcmagent
+if [[ $cmd == down || $with_local == true ]] && [[ -e $state/local-app || -e $state/local-agent.pem ]]; then
+    die 'This lab has a legacy Entra app. Use the previous script to clean it up before switching to Arc.'
+fi
 azlab() { az "$@" --subscription "$sub" --only-show-errors; }
 aks() { azlab aks "$@" -g "$rg" -n "$cluster"; }
 query() { azlab "$@" -o tsv; }
@@ -145,117 +148,99 @@ fetch() {
     echo "$digest  $path" | sha256sum --check --status || die "Checksum mismatch: remove $path and retry"
 }
 
-# Microsoft Graph uses the CLI's current tenant, independent of --subscription.
-check_tenant() {
-    [[ $tenant && $(az account show --query tenantId -o tsv) == "$tenant" ]] ||
-        die 'Select the lab subscription with az account set before managing the local identity'
+# Experimental ACL install. The Azure Linux RPM contains only /opt and /var
+# payloads, but its scriptlets target /usr/bin and /lib (read-only on ACL).
+install_arc() {
+    if connect local "sudo -n test -x $arc_bin && test -f /etc/systemd/system/himdsd.service"; then return; fi
+    step 'Installing Azure Connected Machine agent 1.71 on ACL'
+    fetch azcmagent-1.71.rpm \
+        https://packages.microsoft.com/azurelinux/3.0/prod/ms-non-oss/x86_64/Packages/a/azcmagent-1.71.03627-1777.x86_64.rpm \
+        15acfbc9ed13da6a5016c9df7b479273f9bdb859d98f989a9b8a8f0701969198
+    rpm2cpio "$state/azcmagent-1.71.rpm" | connect local 'cd / && sudo -n cpio -idm --no-absolute-filenames'
+    connect local sudo -n bash -s <<'ARC'
+set -euo pipefail
+getent group himds >/dev/null || groupadd -r himds
+for account in himds arcproxy; do
+    getent passwd "$account" >/dev/null || useradd -r -g himds -s /bin/false "$account"
+done
+chown -R himds:himds /var/opt/azcmagent
+install -D -m 644 /opt/azcmagent/datafiles/azcmagent.conf /etc/systemd/system.conf.d/azcmagent.conf
+install -m 644 /opt/azcmagent/datafiles/{himdsd*.socket,himdsd.service,arcproxyd.service} /etc/systemd/system/
+install -d -m 700 /var/lib/GuestConfig
+for pair in GC_Service:gcad GC_Ext:extd; do
+    root=/opt/${pair%:*}/GC
+    unit=${pair#*:}
+    install -d -m 700 "$root/sockets"
+    chmod 700 "$root/gc_linux_service" "$root"/*.sh
+    sed "s|<EXE_FILE_PATH>|$root/gc_linux_service|g" "$root/service_scripts/$unit.systemd" > "/etc/systemd/system/$unit.service"
+done
+systemctl daemon-reload
+systemctl enable --now himdsd.socket himdsd-https.socket himdsd-ipv6.socket himdsd-https-ipv6.socket himdsd.service arcproxyd.service gcad.service extd.service
+ARC
 }
 
-# The UUID in the lab's owner tag also identifies the app. Never adopt or
-# delete an app just because its display name matches, even after interruption.
-lookup_app() {
-    local apps filter="displayName eq '$app_name'"
-    check_tenant
-    if [[ -s $state/local-app ]]; then filter="appId eq '$(<"$state/local-app")'"; fi
-    apps=$(az ad app list --filter "$filter" --query '[].{appId:appId,tags:tags}' -o json --only-show-errors) ||
-        die 'Cannot access Microsoft Graph. Sign in with an approved Azure CLI session or supply an existing identity (see README).'
-    client=$(jq -r '.[0].appId // empty' <<< "$apps")
-    if [[ $client ]]; then
-        if [[ ! -s $local_pem ]] || ! jq -e --arg tag "$app_name" 'length == 1 and (.[0].tags | index($tag) != null)' <<< "$apps" >/dev/null; then
-            die 'Entra application ownership mismatch; check local lab state'
-        fi
-        if [[ -s $state/local-app && $(<"$state/local-app") != "$client" ]]; then die 'Entra application ID changed'; fi
-    fi
+# Use Arc's documented ARM authentication over SSH. The short-lived config
+# exists only on the guest's tmpfs, never in argv, Ignition or the lab state.
+arc_action() {
+    local action=$1
+    step "Azure Arc $action: $guest"
+    az account get-access-token --subscription "$sub" --resource https://management.azure.com/ --only-show-errors -o json |
+        jq -ce --arg action "$action" --arg name "$guest" --arg rg "$rg" --arg region "$region" --arg owner "$owner" '
+            select(.accessToken and .subscription and .tenant) | {"access-token":.accessToken} +
+            if $action == "connect" then {"subscription-id":.subscription,"tenant-id":.tenant,"location":$region,
+                "resource-group":$rg,"resource-name":$name,tags:("aksFlexDev="+$owner)} else {} end' |
+        connect local "sudo -n bash -c 'set -eu
+            umask 077
+            conf=\$(mktemp --suffix=.json /run/arc-config.XXXXXXXX)
+            trap \"rm -f -- \$conf\" EXIT
+            cat >\"\$conf\"
+            test -s \"\$conf\"
+            $arc_bin $action --config \"\$conf\"
+        '"
 }
 
-check_identity() {
-    tenant=$(query account show --query tenantId)
-    principal=
-    local guid='^[a-fA-F0-9-]{36}$'
-    credential_flag=--sp-client-certificate-file
-    if [[ ${LOCAL_CLIENT_ID:-}${LOCAL_SECRET_FILE:-}${LOCAL_CERT_FILE:-}${LOCAL_PRINCIPAL_ID:-} ]]; then
-        [[ ! -e $local_pem && ! -e $state/local-app ]] || die 'This lab already uses its own Entra application'
-        client=${LOCAL_CLIENT_ID:-}
-        credential=${LOCAL_CERT_FILE:-${LOCAL_SECRET_FILE:-}}
-        [[ $client =~ $guid && -f $credential && -s $credential && -r $credential ]] ||
-            die 'Set LOCAL_CLIENT_ID and one of LOCAL_CERT_FILE or LOCAL_SECRET_FILE'
-        if [[ ${LOCAL_SECRET_FILE:-} ]]; then
-            [[ ! ${LOCAL_CERT_FILE:-} ]] || die 'Choose one local credential file'
-            credential_flag=--sp-client-secret-file
-        fi
-        principal=${LOCAL_PRINCIPAL_ID:-}
-        if [[ ! $principal ]]; then
-            check_tenant
-            principal=$(az ad sp show --id "$client" --query id -o tsv --only-show-errors)
-        fi
-        [[ $principal =~ $guid ]] || die 'Expected the service principal object ID (LOCAL_PRINCIPAL_ID)'
-        if [[ -s $state/local-external && $(<"$state/local-external") != "$client $principal" ]]; then die 'Local identity changed'; fi
-        return
-    fi
-    [[ ! -e $state/local-external ]] || die 'Supply the original external service principal settings for this lab'
-    command -v openssl >/dev/null || die 'Install OpenSSL to create the local identity'
-    credential=$local_pem
-    if [[ -s $state/local-app && -s $state/local-principal ]]; then
-        client=$(<"$state/local-app")
-        principal=$(<"$state/local-principal")
-        [[ $client =~ $guid && $principal =~ $guid && -s $local_pem ]] || die 'Incomplete local identity state'
-    else
-        step 'Checking Microsoft Graph access for the local identity'
-        lookup_app
-        if [[ ! $client && -s $state/local-app ]]; then die 'The saved Entra app was not found; check the active tenant'; fi
-    fi
-    if [[ -s $local_pem ]]; then
-        openssl x509 -in "$local_pem" -checkend 0 -noout >/dev/null || die 'The local certificate is invalid or expired'
-    fi
+arc_machine() {
+    connect local "sudo -n $arc_bin show --json" | jq -er '.resourceId // ""'
 }
 
-ensure_identity() {
-    if [[ $credential != "$local_pem" ]]; then
-        echo "$client $principal" > "$state/local-external"
-        return
+connect_arc() {
+    local current principal deadline
+    install_arc
+    connect local 'sudo -n systemctl start himdsd arcproxyd gcad extd && systemctl is-active --quiet himdsd'
+    current=$(arc_machine)
+    if [[ ! $current ]]; then
+        arc_action connect
+        current=$(arc_machine)
     fi
-    if [[ ${principal:-} ]]; then return; fi
-    step 'Preparing a certificate-backed Entra identity for the local VM'
-    if [[ ! $client ]]; then
-        if [[ ! -s $local_pem ]]; then
-            openssl req -new -x509 -newkey rsa:3072 -nodes -sha256 -days 90 -subj "/CN=$app_name" \
-                -keyout "$local_pem.part" -out "$state/local.crt" 2>"$state/openssl.log" || die "See $state/openssl.log"
-            cat "$state/local.crt" >> "$local_pem.part"
-            mv "$local_pem.part" "$local_pem"
-        fi
-        # Register only the public certificate, in the same request as the app.
-        local cert body
-        cert=$(openssl x509 -in "$local_pem" -outform DER | openssl base64 -A)
-        body=$(jq -nc --arg name "$app_name" --arg cert "$cert" '{displayName:$name,tags:[$name],signInAudience:"AzureADMyOrg",
-            keyCredentials:[{type:"AsymmetricX509Cert",usage:"Verify",key:$cert}]}')
-        client=$(az rest --method post --url https://graph.microsoft.com/v1.0/applications --body "$body" \
-            --query appId -o tsv --only-show-errors)
-    fi
-    [[ $client =~ ^[a-fA-F0-9-]{36}$ ]] || die 'Invalid application ID returned by Entra'
-    echo "$client" > "$state/local-app"
-    principal=$(az ad sp list --filter "appId eq '$client'" --query '[0].id' -o tsv --only-show-errors)
-    if [[ ! $principal ]]; then
-        principal=$(az ad sp create --id "$client" --query id -o tsv --only-show-errors) ||
-            die 'Service principal creation failed; allow time for Entra replication, then rerun'
-    fi
-    [[ $principal =~ ^[a-fA-F0-9-]{36}$ ]] || die 'Invalid service principal ID returned by Entra'
-    echo "$principal" > "$state/local-principal"
+    [[ ${current,,} == "${arc_id,,}" ]] || die 'Arc is attached to a different machine; check azcmagent show'
+    step "Checking $guest's Azure Arc identity"
+    deadline=$((SECONDS + 300))
+    while true; do
+        principal=$(query resource show --ids "$arc_id" --api-version 2025-01-13 \
+            --query "tags.aksFlexDev=='$owner' && properties.status=='Connected' && identity.principalId")
+        if [[ $principal =~ ^[a-fA-F0-9-]{36}$ ]]; then break; fi
+        (( SECONDS < deadline )) || die 'Timed out waiting for the lab-owned Arc managed identity'
+        sleep 5
+    done
+    grant "$principal"
 }
 
-delete_identity() {
-    if [[ ! -e $local_pem && ! -e $state/local-app ]]; then return; fi
-    step 'Removing the lab-created application and its home-tenant service principal'
-    tenant=$(query account show --query tenantId)
-    lookup_app
-    if [[ $client ]]; then az ad app delete --id "$client" --only-show-errors; fi
+disconnect_arc() {
+    local current
+    if [[ ! -e $state/qemu.pid ]] || ! connect local "sudo -n test -x $arc_bin"; then return; fi
+    current=$(arc_machine)
+    if [[ ! $current ]]; then return; fi
+    [[ ${current,,} == "${arc_id,,}" ]] || die 'Refusing to disconnect an unrelated Arc machine'
+    arc_action disconnect
 }
 
 check() {
     step "Checking $region / $rg"
-    local tools=(az kubectl curl jq ssh ssh-keygen sha256sum tar sort) tool cli preview feature
+    local tools=(az kubectl curl jq ssh ssh-keygen sha256sum tar sort) tool cli preview feature provider
     [[ $(uname -sm) == 'Linux x86_64' ]] || die 'Run on Linux x86_64'
     if $with_local; then
-        tools+=(python3 qemu-system-x86_64 qemu-img qemu-nbd)
+        [[ ! -e $state/local-external ]] || die 'Use a fresh local VM for Arc instead of an existing external identity'
+        tools+=(python3 qemu-system-x86_64 qemu-img qemu-nbd rpm2cpio)
         [[ -r /dev/kvm && -w /dev/kvm ]] || die 'Local VM needs access to /dev/kvm'
     fi
     for tool in "${tools[@]}"; do command -v "$tool" >/dev/null || die "Missing command: $tool"; done
@@ -282,7 +267,9 @@ check() {
     if [[ $exists == false && -e $KUBECONFIG ]]; then die 'Lab group disappeared. Run down to clear stale local state.'; fi
     if $with_local; then
         python3 -c 'import sys; sys.exit(sys.version_info < (3,10))' || die 'Install Python >= 3.10'
-        check_identity
+        for provider in Microsoft.HybridCompute Microsoft.GuestConfiguration Microsoft.HybridConnectivity; do
+            [[ $(query provider show -n "$provider" --query registrationState) == Registered ]] || die "Register $provider for Azure Arc"
+        done
         if [[ $cmd == check ]]; then
             (
                 tmp=$(mktemp -d)
@@ -447,6 +434,8 @@ gateway() {
     ensure_pool pubgw --node-count 1 --node-vm-size "$size" --vnet-subnet-id "$subnet" \
         --enable-node-public-ip --allowed-host-ports 51820-51899/udp --labels net.unbounded-cloud.io/gateway=public
     site local-site 192.168.111.0/24 10.85.0.0/16
+    # The workstation path can be as small as 1360. Reserve 80 bytes for
+    # WireGuard; small packets can pass while kubelet TLS otherwise stalls.
     kubectl apply -f - <<'EOF'
 apiVersion: net.unbounded-cloud.io/v1alpha1
 kind: GatewayPool
@@ -455,6 +444,7 @@ spec:
   type: External
   nodeSelector: {net.unbounded-cloud.io/gateway: public}
   tunnelProtocol: WireGuard
+  tunnelMTU: 1280
 ---
 apiVersion: net.unbounded-cloud.io/v1alpha1
 kind: SiteGatewayPoolAssignment
@@ -463,6 +453,7 @@ spec:
   sites: [azure-site, local-site]
   gatewayPools: [flex-gw]
   tunnelProtocol: WireGuard
+  tunnelMTU: 1280
 EOF
     kubectl wait --for='jsonpath={.status.nodes[*].externalIPs[*]}' gatewaypool/flex-gw --timeout=5m
 }
@@ -557,7 +548,7 @@ upload() {
 join() {
     local target=$1 node=$2 deadline=$((SECONDS + 360)) attempt rc
     local log=$state/$target-bootstrap.log
-    local auth=(--auth msi)
+    local auth=(--auth msi) env_args=()
     step "Waiting for SSH on $node (try: $0 ssh $target)"
     if [[ $target == azure ]] && prefer_private; then private_ssh; fi
     until connect "$target" 'sudo -n true' 2> "$state/$target-ssh.log"; do
@@ -573,15 +564,16 @@ join() {
         if [[ ! $work ]]; then prepare_agent; fi
         step "Bootstrapping $node (log: $log)"
         if [[ $target == local ]]; then
-            connect local 'sudo install -d -m 700 /etc/aks-flex-node/credentials'
-            upload local /etc/aks-flex-node/credentials/sp "$credential"
-            auth=(--auth service-principal --sp-tenant-id "$tenant" --sp-client-id "$client" "$credential_flag" /etc/aks-flex-node/credentials/sp)
+            auth=(--auth arc)
+            # SSH sessions do not inherit Arc's systemd DefaultEnvironment.
+            env_args=(env PATH=/opt/azcmagent/bin:/usr/bin:/usr/sbin IMDS_ENDPOINT=http://localhost:40342
+                IDENTITY_ENDPOINT=http://localhost:40342/metadata/identity/oauth2/token)
         fi
         upload "$target" /run/agent.tgz "$archive"
         upload "$target" /run/aks-flex-bootstrap.sh "$bootstrap"
         # Retry only the pool data fetch, before the agent starts mutating the host.
         for attempt in {1..6}; do
-            if connect "$target" sudo bash /run/aks-flex-bootstrap.sh --fetch-bootstrap-data --cluster-resource-id "$aks_id" \
+            if connect "$target" sudo "${env_args[@]}" bash /run/aks-flex-bootstrap.sh --fetch-bootstrap-data --cluster-resource-id "$aks_id" \
                 --agent-pool-name "$pool" "${auth[@]}" --agent-url file:///run/agent.tgz --agent-sha256 "$archive_sha" 2>&1 | tee "$log"; then
                 break
             else
@@ -753,6 +745,8 @@ status() {
     fi
     if [[ -e $state/local.qcow2 ]]; then
         echo "SSH: $0 ssh local (core@$local_ip:$local_port)"
+        connect local "sudo -n $arc_bin show --json" 2>/dev/null | jq -er '"Arc (local): \(.status)  version: \(.agentVersion)"' ||
+            echo 'Arc (local): not installed or unavailable'
         agent_status local
     fi
     if [[ -s $KUBECONFIG ]]; then
@@ -771,15 +765,14 @@ case "$cmd" in
     up|add-local)
         check
         prepare
-        if $with_local; then ensure_identity; fi
         cluster_up
         azure_up
         join azure "$vm"
         if $with_local; then
-            grant "$principal"
-            gateway
             step "Starting $guest (console: $state/serial.log)"
             qemu_ctl start
+            connect_arc
+            gateway
             join local "$guest"
         fi
         status ;;
@@ -800,7 +793,7 @@ case "$cmd" in
     down)
         step "Removing lab $region / $rg"
         group_exists
-        delete_identity
+        if [[ $exists == true ]]; then disconnect_arc; fi
         if [[ -e $state/qemu.pid ]]; then qemu_ctl stop; fi
         if [[ $exists == true ]]; then azlab group delete -n "$rg" --yes; fi
         rm -rf -- "$state" ;;
