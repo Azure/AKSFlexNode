@@ -179,6 +179,7 @@ func Run(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 		return fmt.Errorf("setup daemon controller: %w", err)
 	}
 	go runRegistryAuth(mgrCtx, log, restCfg, cfg, store, nodeName, gate, lifecycle, stackChanges)
+	go runArtifactStreaming(mgrCtx, log, cfg, store, gate, lifecycle)
 
 	go func() {
 		ctx := mgrCtx

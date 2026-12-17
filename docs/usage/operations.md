@@ -18,6 +18,43 @@ This guide covers host inspection, current lifecycle operations, reset, and trou
 
 AKS or the operator owns workload disruption decisions. Cordon and drain the Kubernetes Node before a disruptive operation when the surrounding control-plane workflow hasn't already done so.
 
+## Enabling Gantry artifact streaming on an existing worker
+
+With a compatible Gantry configurator, enabling artifact streaming does not
+require restarting the nspawn worker, bare-metal host, or VM. Selecting the
+snapshotter still requires a containerd service restart, managed by Gantry.
+
+The configurator publishes the minimum NBD device count as a decimal integer
+between 1 and 1024 in
+`/var/lib/gantry/snapshotter-config/host-preparation-request` inside the worker.
+The host agent checks the applied worker's request every ten seconds after
+startup completes, serialized with worker lifecycle operations. Without a
+request it makes no streaming-related host changes.
+
+For nspawn workers, the agent loads NBD if necessary, adds individual live
+`DeviceAllow` grants without clearing existing permissions, and uses
+`machinectl bind` to expose missing devices. It verifies device access and
+worker identity before recording success, and regenerates the normal nspawn
+configuration for subsequent starts without restarting the current worker.
+Containerized agents execute these commands against the physical host.
+
+With `bootstrap.isolation: none`, device preparation happens directly on the
+host, without nspawn operations. Gantry must select the agent-owned
+`unbounded-containerd.service` and `/etc/unbounded/containerd/config.toml`,
+not the distribution's containerd service or configuration.
+
+The agent persists its NBD module loading and options for future host boots.
+If an already-loaded module has insufficient capacity, a device destination
+conflicts, or configuration owned by another writer conflicts, it logs an
+explicit error and retries. It never unloads NBD or restarts a worker to
+resolve these errors. Removing the request does not revoke devices that
+running streamed workloads may still need.
+
+This requires both the host-agent support and a configurator that publishes
+the request. Older agents cannot live-bind the missing devices, and older
+configurators do not request preparation. Experimental OCI isolation is not
+supported by this preparation loop.
+
 ## Where the agent is installed
 
 When the agent runs in containers on Azure Container Linux, which is experimental, none of it is installed on the host, and this section doesn't apply; see [Azure Container Linux](azure-container-linux.md). Everywhere else, the agent keeps its binaries and helpers under `/opt/unbounded/agent`: the `aks-flex-node` link in `/opt/unbounded/agent/bin`, along with the nspawn lifecycle helper, the blue/green binaries and recovery script in `/opt/unbounded/agent/lib/aks-flex-node`, and the LocalDNS helper in `/opt/unbounded/agent/libexec`. The config, state, logs, and systemd units stay under `/etc`, `/var`, and `/etc/systemd/system`.
