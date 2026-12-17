@@ -7,14 +7,15 @@ usage() {
     cat <<'EOF'
 aks-flex-dev.sh check [--with-local]  Check tools, subscription and gallery access
                 up [--with-local]     Create or resume the lab
-                add-local             Add/resume the QEMU node
+                add-local             Join QEMU with a pool-scoped Entra identity
+                start-local           Boot just the local VM for SSH (no new join)
                 upgrade azure|local|all SOURCE
                                       Switch running agents in place
                 stop-local            Stop QEMU, keeping its disk and the Azure lab
                 ssh azure|local [cmd] Open a shell or run a command as core
                 allow-ssh             Refresh or change the Azure SSH rule
                 status                Show nodes, sites and SSH endpoints
-                down                  Delete this lab, including its dedicated resource group
+                down                  Remove lab, group and lab-created Entra app
 
 Choose one agent source for check/up/add-local (default: v0.5.0), required for upgrade:
   --version TAG|latest   Published AKSFlexNode release
@@ -65,7 +66,7 @@ case "$cmd" in
         if [[ ! $selector && ${AGENT_BINARY:-} ]]; then selector=--binary; selection=$AGENT_BINARY; fi
         if [[ $cmd == upgrade && ! $selector ]]; then die 'Choose --version, --source, --ref or --binary'; fi ;;
     ssh) [[ ${2:-} == azure || ${2:-} == local ]] || die 'Specify ssh azure or ssh local' ;;
-    status|stop-local|down) [[ $# == 1 ]] || die "Unexpected arguments for $cmd" ;;
+    status|start-local|stop-local|down) [[ $# == 1 ]] || die "Unexpected arguments for $cmd" ;;
     help|-h|--help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
 esac
@@ -119,6 +120,8 @@ done
 image=/SharedGalleries/$gallery/Images/acl-1es-eval
 aks_id=/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.ContainerService/managedClusters/$cluster
 scope=$aks_id/agentPools/$pool
+app_name=aks-flex-dev-$owner
+local_pem=$state/local-agent.pem
 azlab() { az "$@" --subscription "$sub" --only-show-errors; }
 aks() { azlab aks "$@" -g "$rg" -n "$cluster"; }
 query() { azlab "$@" -o tsv; }
@@ -140,6 +143,111 @@ fetch() {
         mv "$path.part" "$path"
     fi
     echo "$digest  $path" | sha256sum --check --status || die "Checksum mismatch: remove $path and retry"
+}
+
+# Microsoft Graph uses the CLI's current tenant, independent of --subscription.
+check_tenant() {
+    [[ $tenant && $(az account show --query tenantId -o tsv) == "$tenant" ]] ||
+        die 'Select the lab subscription with az account set before managing the local identity'
+}
+
+# The UUID in the lab's owner tag also identifies the app. Never adopt or
+# delete an app just because its display name matches, even after interruption.
+lookup_app() {
+    local apps filter="displayName eq '$app_name'"
+    check_tenant
+    if [[ -s $state/local-app ]]; then filter="appId eq '$(<"$state/local-app")'"; fi
+    apps=$(az ad app list --filter "$filter" --query '[].{appId:appId,tags:tags}' -o json --only-show-errors) ||
+        die 'Cannot access Microsoft Graph. Sign in with an approved Azure CLI session or supply an existing identity (see README).'
+    client=$(jq -r '.[0].appId // empty' <<< "$apps")
+    if [[ $client ]]; then
+        if [[ ! -s $local_pem ]] || ! jq -e --arg tag "$app_name" 'length == 1 and (.[0].tags | index($tag) != null)' <<< "$apps" >/dev/null; then
+            die 'Entra application ownership mismatch; check local lab state'
+        fi
+        if [[ -s $state/local-app && $(<"$state/local-app") != "$client" ]]; then die 'Entra application ID changed'; fi
+    fi
+}
+
+check_identity() {
+    tenant=$(query account show --query tenantId)
+    principal=
+    local guid='^[a-fA-F0-9-]{36}$'
+    credential_flag=--sp-client-certificate-file
+    if [[ ${LOCAL_CLIENT_ID:-}${LOCAL_SECRET_FILE:-}${LOCAL_CERT_FILE:-}${LOCAL_PRINCIPAL_ID:-} ]]; then
+        [[ ! -e $local_pem && ! -e $state/local-app ]] || die 'This lab already uses its own Entra application'
+        client=${LOCAL_CLIENT_ID:-}
+        credential=${LOCAL_CERT_FILE:-${LOCAL_SECRET_FILE:-}}
+        [[ $client =~ $guid && -f $credential && -s $credential && -r $credential ]] ||
+            die 'Set LOCAL_CLIENT_ID and one of LOCAL_CERT_FILE or LOCAL_SECRET_FILE'
+        if [[ ${LOCAL_SECRET_FILE:-} ]]; then
+            [[ ! ${LOCAL_CERT_FILE:-} ]] || die 'Choose one local credential file'
+            credential_flag=--sp-client-secret-file
+        fi
+        principal=${LOCAL_PRINCIPAL_ID:-}
+        if [[ ! $principal ]]; then
+            check_tenant
+            principal=$(az ad sp show --id "$client" --query id -o tsv --only-show-errors)
+        fi
+        [[ $principal =~ $guid ]] || die 'Expected the service principal object ID (LOCAL_PRINCIPAL_ID)'
+        if [[ -s $state/local-external && $(<"$state/local-external") != "$client $principal" ]]; then die 'Local identity changed'; fi
+        return
+    fi
+    [[ ! -e $state/local-external ]] || die 'Supply the original external service principal settings for this lab'
+    command -v openssl >/dev/null || die 'Install OpenSSL to create the local identity'
+    credential=$local_pem
+    if [[ -s $state/local-app && -s $state/local-principal ]]; then
+        client=$(<"$state/local-app")
+        principal=$(<"$state/local-principal")
+        [[ $client =~ $guid && $principal =~ $guid && -s $local_pem ]] || die 'Incomplete local identity state'
+    else
+        step 'Checking Microsoft Graph access for the local identity'
+        lookup_app
+        if [[ ! $client && -s $state/local-app ]]; then die 'The saved Entra app was not found; check the active tenant'; fi
+    fi
+    if [[ -s $local_pem ]]; then
+        openssl x509 -in "$local_pem" -checkend 0 -noout >/dev/null || die 'The local certificate is invalid or expired'
+    fi
+}
+
+ensure_identity() {
+    if [[ $credential != "$local_pem" ]]; then
+        echo "$client $principal" > "$state/local-external"
+        return
+    fi
+    if [[ ${principal:-} ]]; then return; fi
+    step 'Preparing a certificate-backed Entra identity for the local VM'
+    if [[ ! $client ]]; then
+        if [[ ! -s $local_pem ]]; then
+            openssl req -new -x509 -newkey rsa:3072 -nodes -sha256 -days 90 -subj "/CN=$app_name" \
+                -keyout "$local_pem.part" -out "$state/local.crt" 2>"$state/openssl.log" || die "See $state/openssl.log"
+            cat "$state/local.crt" >> "$local_pem.part"
+            mv "$local_pem.part" "$local_pem"
+        fi
+        # Register only the public certificate, in the same request as the app.
+        local cert body
+        cert=$(openssl x509 -in "$local_pem" -outform DER | openssl base64 -A)
+        body=$(jq -nc --arg name "$app_name" --arg cert "$cert" '{displayName:$name,tags:[$name],signInAudience:"AzureADMyOrg",
+            keyCredentials:[{type:"AsymmetricX509Cert",usage:"Verify",key:$cert}]}')
+        client=$(az rest --method post --url https://graph.microsoft.com/v1.0/applications --body "$body" \
+            --query appId -o tsv --only-show-errors)
+    fi
+    [[ $client =~ ^[a-fA-F0-9-]{36}$ ]] || die 'Invalid application ID returned by Entra'
+    echo "$client" > "$state/local-app"
+    principal=$(az ad sp list --filter "appId eq '$client'" --query '[0].id' -o tsv --only-show-errors)
+    if [[ ! $principal ]]; then
+        principal=$(az ad sp create --id "$client" --query id -o tsv --only-show-errors) ||
+            die 'Service principal creation failed; allow time for Entra replication, then rerun'
+    fi
+    [[ $principal =~ ^[a-fA-F0-9-]{36}$ ]] || die 'Invalid service principal ID returned by Entra'
+    echo "$principal" > "$state/local-principal"
+}
+
+delete_identity() {
+    if [[ ! -e $local_pem && ! -e $state/local-app ]]; then return; fi
+    step 'Removing the lab-created application and its home-tenant service principal'
+    tenant=$(query account show --query tenantId)
+    lookup_app
+    if [[ $client ]]; then az ad app delete --id "$client" --only-show-errors; fi
 }
 
 check() {
@@ -174,12 +282,7 @@ check() {
     if [[ $exists == false && -e $KUBECONFIG ]]; then die 'Lab group disappeared. Run down to clear stale local state.'; fi
     if $with_local; then
         python3 -c 'import sys; sys.exit(sys.version_info < (3,10))' || die 'Install Python >= 3.10'
-        [[ ${LOCAL_CLIENT_ID:-} =~ ^[a-fA-F0-9-]{36}$ && -s ${LOCAL_SECRET_FILE:-} && -r ${LOCAL_SECRET_FILE:-} ]] || die 'Set LOCAL_CLIENT_ID and LOCAL_SECRET_FILE (see README)'
-        tenant=$(query account show --query tenantId)
-        # Graph commands use the current tenant and don't take --subscription.
-        [[ $(az account show --query tenantId -o tsv) == "$tenant" ]] || die 'Select the lab subscription with az account set before looking up the local identity'
-        principal=$(az ad sp show --id "$LOCAL_CLIENT_ID" --query id -o tsv)
-        [[ $principal && $tenant ]] || die 'Cannot resolve local service principal'
+        check_identity
         if [[ $cmd == check ]]; then
             (
                 tmp=$(mktemp -d)
@@ -471,8 +574,8 @@ join() {
         step "Bootstrapping $node (log: $log)"
         if [[ $target == local ]]; then
             connect local 'sudo install -d -m 700 /etc/aks-flex-node/credentials'
-            upload local /etc/aks-flex-node/credentials/sp "$LOCAL_SECRET_FILE"
-            auth=(--auth service-principal --sp-tenant-id "$tenant" --sp-client-id "$LOCAL_CLIENT_ID" --sp-client-secret-file /etc/aks-flex-node/credentials/sp)
+            upload local /etc/aks-flex-node/credentials/sp "$credential"
+            auth=(--auth service-principal --sp-tenant-id "$tenant" --sp-client-id "$client" "$credential_flag" /etc/aks-flex-node/credentials/sp)
         fi
         upload "$target" /run/agent.tgz "$archive"
         upload "$target" /run/aks-flex-bootstrap.sh "$bootstrap"
@@ -498,6 +601,19 @@ join() {
     step "Waiting for $node to be Ready"
     kubectl wait --for=create "node/$node" --timeout=3m
     kubectl wait --for=condition=Ready "node/$node" --timeout=5m
+    step "Verifying ARM Machine registration for $node in $pool"
+    local machine
+    deadline=$((SECONDS + 180))
+    while true; do
+        machine=$(query aks machine list -g "$rg" --cluster-name "$cluster" --nodepool-name "$pool" \
+            --query "[?properties.kubernetes.nodeName=='$node'].properties.provisioningState | [0]")
+        case $machine in
+            Succeeded) echo "$node: ARM Machine Succeeded"; break ;;
+            Failed|Canceled) die "ARM Machine $node: $machine" ;;
+        esac
+        (( SECONDS < deadline )) || die "ARM Machine $node: ${machine:-not found}. Check agent logs and pool role."
+        sleep 10
+    done
 }
 
 upgrade_node() {
@@ -537,10 +653,11 @@ REMOTE
 
 agent_status() {
     local dest=$1 info hash saved origin=unknown
-    if ! info=$(connect "$dest" "sudo -n sha256sum $agent_bin && sudo -n $agent_bin version" 2>/dev/null); then
+    if ! info=$(connect "$dest" "if sudo -n test -x $agent_bin; then sudo -n sha256sum $agent_bin && sudo -n $agent_bin version; else echo absent; fi" 2>/dev/null); then
         echo "Agent ($dest): unavailable over SSH"
         return
     fi
+    if [[ $info == absent ]]; then echo "Agent ($dest): not installed"; return; fi
     hash=${info%% *}
     if [[ -s $state/$dest-agent ]]; then
         read -r saved origin < "$state/$dest-agent"
@@ -654,12 +771,13 @@ case "$cmd" in
     up|add-local)
         check
         prepare
+        if $with_local; then ensure_identity; fi
         cluster_up
         azure_up
         join azure "$vm"
         if $with_local; then
-            gateway
             grant "$principal"
+            gateway
             step "Starting $guest (console: $state/serial.log)"
             qemu_ctl start
             join local "$guest"
@@ -670,12 +788,19 @@ case "$cmd" in
         if [[ $1 == azure ]] && prefer_private; then private_ssh; fi
         trap - ERR
         connect "$@" ;;
+    start-local)
+        verify_owner
+        local_tools
+        step "Booting $guest only (console: $state/serial.log)"
+        qemu_ctl start
+        echo "SSH: $0 ssh local. To register a new node with AKS, run $0 add-local." ;;
     stop-local) if [[ -e $state/qemu.pid ]]; then qemu_ctl stop; fi ;;
     status) status ;;
     allow-ssh) verify_owner; allow_ssh; rm -f "$state/private-ssh" ;;
     down)
         step "Removing lab $region / $rg"
         group_exists
+        delete_identity
         if [[ -e $state/qemu.pid ]]; then qemu_ctl stop; fi
         if [[ $exists == true ]]; then azlab group delete -n "$rg" --yes; fi
         rm -rf -- "$state" ;;

@@ -93,22 +93,33 @@ you switch back. A rejected tag never falls back to a public IP rule.
 ## Add the local VM
 
 You need Python 3.10+, KVM, QEMU x86 with user networking, `qemu-img`, `qemu-nbd`,
-OVMF, free loopback ports 2222 and 8299, and permission to create and export a
-temporary disk. Use an existing service principal in the subscription's tenant;
-the script grants it the Flex Node Agent Role on this pool and copies its secret
-over SSH to a root-only file on the guest. The Azure VM uses its managed identity.
+OVMF, OpenSSL, free loopback ports 2222 and 8299, and permission to create and
+export a temporary disk. Select the lab subscription with `az account set` first.
+By default `add-local` creates a single-tenant Entra app and service principal
+with a 90-day RSA certificate. This requires Microsoft Graph access and permission
+to create both objects. `check` checks read access without creating an identity.
 
 ```bash
-export LOCAL_CLIENT_ID='<application-client-id>'
-export LOCAL_SECRET_FILE="$HOME/.config/flex-dev/secret"  # raw secret only, chmod 600
 ./aks-flex-dev.sh check --with-local
 ./aks-flex-dev.sh add-local     # or start both from scratch with: ./aks-flex-dev.sh up --with-local
 ./aks-flex-dev.sh ssh local
 ```
 
-The first run exports the ACL image. QEMU defaults to `LOCAL_CPUS=4` and
-`LOCAL_MEMORY_MB=4096`. After a workstation reboot, export both variables above
-again and rerun `add-local` to reuse the disk. To rebuild a broken guest, run
+The private PEM stays in `.aks-flex-dev/` and a root-only copy goes to the guest
+over SSH. Reruns reuse the identity. `down` deletes the lab-created application
+and its home-tenant principal; keep Graph access for cleanup. Both VMs need a
+`Succeeded` ARM Machine in the Flex pool as well as a `Ready` Kubernetes Node.
+
+**Existing identity:** If Graph access or app creation is restricted, set
+`LOCAL_CLIENT_ID` and `LOCAL_CERT_FILE` (PEM certificate and private key) or
+`LOCAL_SECRET_FILE` (raw secret) before the first `add-local`. Use files with mode
+`0600`. Supply `LOCAL_PRINCIPAL_ID` (service principal object ID) to skip the Graph
+lookup. Reuse those settings on reruns. The script grants only the Flex Node Agent
+Role at pool scope and never deletes an external identity.
+
+`start-local` boots just the VM for SSH in an existing lab. Use `add-local` to
+finish a pending join. QEMU defaults to `LOCAL_CPUS=4` and `LOCAL_MEMORY_MB=4096`.
+After a workstation reboot, rerun `add-local` to reuse the disk. To rebuild a broken guest, run
 `./aks-flex-dev.sh stop-local`, remove only `.aks-flex-dev/local.qcow2`, then run
 `add-local` again. This discards the guest's data but keeps the cached image and Azure lab.
 
