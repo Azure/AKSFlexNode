@@ -577,6 +577,16 @@
       ]
     },
     {
+      "path": "hack/aks-flex-dev/README.md",
+      "protectAnchors": true,
+      "anchors": [
+        "add-the-local-vm",
+        "aks-flex-node-dev-lab",
+        "debug-and-clean-up",
+        "quick-start"
+      ]
+    },
+    {
       "path": "hack/e2e/README.md",
       "protectAnchors": true,
       "anchors": [

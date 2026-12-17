@@ -1,0 +1,97 @@
+# AKS Flex Node dev lab
+
+Bring up a public AKS cluster and an **Azure Container Linux (ACL)** VM in one VNet.
+Optionally join a second ACL VM running locally to the **same FlexNodes pool**.
+Both use the same gallery build and `core` SSH account. ACL support is experimental.
+
+```text
+AKS system node ── Azure Flex VM      (two billable Azure VMs)
+       └── optional public WireGuard gateway ── local QEMU Flex VM
+                   (+ one billable Azure VM)
+```
+
+## Quick start
+
+Copy `aks-flex-dev.sh` into a writable directory on **Linux x86_64**. It downloads
+checksummed AKSFlexNode v0.5.0 and Unbounded v0.21.0 tools. You need Bash, Azure CLI
+2.90+, kubectl 1.31+ (prefer 1.36), jq, curl, tar, OpenSSH and GNU coreutils.
+
+```bash
+chmod +x aks-flex-dev.sh
+az login
+export AZURE_SUBSCRIPTION_ID="$(az account show --query id -o tsv)"  # or set your subscription GUID
+az extension add -n aks-preview --allow-preview true --version 22.0.0b8 --upgrade
+az sig list-shared -l westus2 --shared-to tenant --query '[].name' -o tsv
+export ACL_GALLERY='<unique name of the shared gallery containing acl-1es-eval>'
+./aks-flex-dev.sh check
+./aks-flex-dev.sh up
+./aks-flex-dev.sh status
+./aks-flex-dev.sh ssh azure
+```
+
+Use a subscription with access to the shared `acl-1es-eval` image in `westus2`,
+AKS admin credentials, resource creation and pool role-assignment permissions.
+If `check` reports missing previews, register `AKSFlexNodePreview` and `PutMachinePreview`
+with `az feature register --namespace Microsoft.ContainerService --name NAME`.
+Once both are `Registered`, run `az provider register -n Microsoft.ContainerService --wait`.
+
+Defaults: `rg-aksflex-dev`, `aks-flex-dev`, `aksflexnodes`, `Standard_D4s_v6`, AKS
+`1.36.2`. Override `RESOURCE_GROUP`, `CLUSTER_NAME`, `FLEX_POOL_NAME`, `VM_SIZE`,
+`AZURE_VM_NAME`, `LOCAL_VM_NAME`, `LOCATION` or `ACL_IMAGE_VERSION` before first `up`.
+Use a **new, dedicated group**. Keep `.aks-flex-dev/` private and beside the script:
+it holds the pinned settings, SSH key, admin kubeconfig, downloads and optional VM disk.
+Share only the script and README. `ACL_GALLERY` is saved on the first `up`.
+To try a local agent build, set `AGENT_BINARY` to a static Linux amd64 executable
+before joining. Rerunning `up` skips active agents; it doesn't upgrade them.
+
+## Add the local VM
+
+You need Python 3.10+, KVM, QEMU x86 with user networking, `qemu-img`, `qemu-nbd`,
+OVMF, free loopback ports 2222 and 8299, and permission to create and export a
+temporary disk. Use an existing service principal in the subscription's tenant;
+the script grants it the Flex Node Agent Role on this pool and copies its secret
+over SSH to a root-only file on the guest. The Azure VM uses its managed identity.
+
+```bash
+export LOCAL_CLIENT_ID='<application-client-id>'
+export LOCAL_SECRET_FILE="$HOME/.config/flex-dev/secret"  # raw secret only, chmod 600
+./aks-flex-dev.sh check --with-local
+./aks-flex-dev.sh add-local     # or start both from scratch with: ./aks-flex-dev.sh up --with-local
+./aks-flex-dev.sh ssh local
+```
+
+The first run exports the ACL image. QEMU defaults to `LOCAL_CPUS=4` and
+`LOCAL_MEMORY_MB=4096`. After a workstation reboot, export both variables above
+again and rerun `add-local` to reuse the disk. To rebuild a broken guest, run
+`./aks-flex-dev.sh stop-local`, remove only `.aks-flex-dev/local.qcow2`, then run
+`add-local` again. This discards the guest's data but keeps the cached image and Azure lab.
+
+## Debug and clean up
+
+```bash
+./aks-flex-dev.sh status    # copy and run the printed export KUBECONFIG=... line
+kubectl get nodes -o wide -L unbounded-cloud.io/site
+kubectl -n unbounded-system get pods -o wide
+./aks-flex-dev.sh ssh azure 'sudo journalctl -u aks-flex-node-agent -n 50 --no-pager'
+./aks-flex-dev.sh ssh local 'sudo systemctl status aks-flex-node-agent'
+
+# Test pod DNS and the kubelet logs callback; try flex-local-01 too.
+node=flex-azure-01
+kubectl run flex-smoke --restart=Never --image=busybox:1.36 \
+  --overrides="{\"spec\":{\"nodeName\":\"$node\"}}" -- nslookup kubernetes.default.svc.cluster.local
+kubectl logs -f flex-smoke --pod-running-timeout=2m
+kubectl delete pod flex-smoke
+
+./aks-flex-dev.sh down          # stops QEMU, deletes the tagged group and all local lab state
+```
+
+- **SSH:** `allow-ssh` refreshes the Azure SSH rule after an IP change. It uses
+  `api.ipify.org` unless you set `SSH_SOURCE_IP` to your public IPv4 address.
+  Check `.aks-flex-dev/{azure,local}-ssh.log` and `serial.log` (local console).
+- **Join:** the script retries a 403 fetching pool data while roles propagate. Check
+  `.aks-flex-dev/{azure,local}-bootstrap.log` for the last attempt. For a partial
+  deployment, inspect the agent logs before resetting the affected node.
+- **Networking:** avoid overlaps with `10.81.0.0/16`, `10.83.0.0/16`, `10.84.0.0/16`,
+  `10.85.0.0/16` and `192.168.111.0/24`. If `kubectl logs` or `exec` stalls on a
+  local pod, check `kubectl get gatewaypool flex-gw -o yaml` and UDP 51820–51899
+  from your network to the gateway, including Azure subnet security rules.

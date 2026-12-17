@@ -1,0 +1,461 @@
+#!/usr/bin/env bash
+# Disposable Azure Container Linux Flex nodes. Copy this file anywhere; see README.md.
+set -Eeuo pipefail
+umask 077
+
+usage() {
+    cat <<'EOF'
+aks-flex-dev.sh check [--with-local]  Check tools, subscription and gallery access
+                up [--with-local]     Create or resume the lab
+                add-local             Add/resume the QEMU node
+                stop-local            Stop QEMU, keeping its disk and the Azure lab
+                ssh azure|local [cmd] Open a shell or run a command as core
+                allow-ssh             Update the Azure SSH source IP
+                status                Show nodes, sites and SSH endpoints
+                down                  Delete this lab, including its dedicated resource group
+EOF
+}
+die() { echo "Error: $*" >&2; exit 1; }
+step() { phase=$*; printf '\n==> %s\n' "$phase" >&2; }
+phase=setup
+trap 'echo "Failed: $phase (line $LINENO). Fix the error and rerun; see README.md for diagnostics." >&2' ERR
+
+cmd=${1:-help}
+with_local=false
+case "$cmd" in
+    check|up) case ${2:-} in --with-local) with_local=true;; '') ;; *) die 'Expected --with-local';; esac ;;
+    add-local) with_local=true ;;
+    ssh) [[ ${2:-} == azure || ${2:-} == local ]] || die 'Specify ssh azure or ssh local' ;;
+    allow-ssh|status|stop-local|down) [[ $# == 1 ]] || die "Unexpected arguments for $cmd" ;;
+    help|-h|--help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+esac
+
+state=$(cd -- "$(dirname -- "$0")" && pwd)/.aks-flex-dev
+export KUBECONFIG=$state/kubeconfig
+key=$state/id_rsa
+raw=https://raw.githubusercontent.com/Azure/AKSFlexNode/v0.5.0
+local_ip=127.0.0.1
+local_port=2222
+
+# Bind every command (including down) to the original subscription and names, even
+# if the user switches Azure CLI defaults between runs. Never source a state file.
+if [[ -s $state/lab ]]; then
+    read -r sub region rg cluster pool vm guest size version owner gallery < "$state/lab"
+    [[ $owner && ${AZURE_SUBSCRIPTION_ID:-$sub} == "$sub" ]] || die "Check $state/lab and AZURE_SUBSCRIPTION_ID"
+else
+    [[ $cmd != down ]] || { echo 'No lab here.'; exit 0; }
+    [[ $cmd == check || $cmd == up ]] || die 'Run up first'
+    command -v az >/dev/null || die 'Install Azure CLI and run az login'
+    sub=${AZURE_SUBSCRIPTION_ID:-$(az account show --query id -o tsv)}
+    region=${LOCATION:-westus2}
+    rg=${RESOURCE_GROUP:-rg-aksflex-dev}
+    cluster=${CLUSTER_NAME:-aks-flex-dev}
+    pool=${FLEX_POOL_NAME:-aksflexnodes}
+    vm=${AZURE_VM_NAME:-flex-azure-01}
+    guest=${LOCAL_VM_NAME:-flex-local-01}
+    size=${VM_SIZE:-Standard_D4s_v6}
+    gallery=${ACL_GALLERY:-}
+    [[ $gallery ]] || die 'Set ACL_GALLERY to the unique name of your shared ACL gallery (see README)'
+    version=${ACL_IMAGE_VERSION:-latest}
+    owner=$(cat /proc/sys/kernel/random/uuid)
+fi
+for value in "$sub" "$region" "$rg" "$cluster" "$pool" "$vm" "$guest" "$size" "$version" "$owner" "$gallery"; do
+    [[ $value =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || die 'Invalid lab setting: use letters, digits, dots, underscores or hyphens'
+done
+[[ $vm != "$guest" ]] || die 'The two hostnames must differ'
+image=/SharedGalleries/$gallery/Images/acl-1es-eval
+aks_id=/subscriptions/$sub/resourceGroups/$rg/providers/Microsoft.ContainerService/managedClusters/$cluster
+scope=$aks_id/agentPools/$pool
+azlab() { az "$@" --subscription "$sub" --only-show-errors; }
+aks() { azlab aks "$@" -g "$rg" -n "$cluster"; }
+query() { azlab "$@" -o tsv; }
+group_exists() {
+    exists=$(query group exists -n "$rg")
+    [[ $exists == true || $exists == false ]] || die "Unexpected response checking $rg"
+    if [[ $exists == true ]]; then verify_owner; fi
+}
+verify_owner() {
+    local tag
+    tag=$(query group show -n "$rg" --query tags.aksFlexDev)
+    [[ $tag == "$owner" ]] || die "$rg isn't owned by this lab. Use a fresh RESOURCE_GROUP."
+}
+
+fetch() {
+    local path=$state/$1 url=$2 digest=$3
+    if [[ ! -f $path ]]; then
+        curl -fsSL --retry 3 "$url" -o "$path.part"
+        mv "$path.part" "$path"
+    fi
+    echo "$digest  $path" | sha256sum --check --status || die "Checksum mismatch: remove $path and retry"
+}
+
+check() {
+    step "Checking $region / $rg"
+    local tools=(az kubectl curl jq ssh ssh-keygen sha256sum tar sort) tool cli preview feature
+    [[ $(uname -sm) == 'Linux x86_64' ]] || die 'Run on Linux x86_64'
+    if $with_local; then
+        tools+=(python3 qemu-system-x86_64 qemu-img qemu-nbd)
+        [[ -r /dev/kvm && -w /dev/kvm ]] || die 'Local VM needs access to /dev/kvm'
+    fi
+    for tool in "${tools[@]}"; do command -v "$tool" >/dev/null || die "Missing command: $tool"; done
+    kubectl version --client -o json | jq -e '.clientVersion.minor | scan("^[0-9]+") | tonumber >= 31' >/dev/null || die 'Install kubectl >= 1.31'
+    cli=$(az version -o json)
+    preview=$(jq -r '.extensions["aks-preview"] // "missing"' <<< "$cli")
+    cli=$(jq -r '.["azure-cli"]' <<< "$cli")
+    printf 'Azure CLI %s; aks-preview %s\n' "$cli" "$preview"
+    printf '%s\n' 2.90.0 "$cli" | sort -VC || die 'Upgrade Azure CLI to >= 2.90.0 and install aks-preview (see README)'
+    if [[ $preview == missing ]] || ! printf '%s\n' 22.0.0b8 "$preview" | sort -VC; then
+        die 'Install aks-preview >= 22.0.0b8 (see README)'
+    fi
+    for feature in AKSFlexNodePreview PutMachinePreview; do
+        [[ $(query feature show --namespace Microsoft.ContainerService --name "$feature" --query properties.state) == Registered ]] || die "Register $feature first"
+    done
+    [[ $(query provider show -n Microsoft.ContainerService --query registrationState) == Registered ]] || die 'Register Microsoft.ContainerService'
+    role=$(query role definition list --name 'Azure Kubernetes Service Flex Node Agent Role' --query "[?roleType=='BuiltInRole'].name | [0]")
+    [[ $role ]] || die 'Flex Node Agent Role unavailable'
+    version=$(query sig image-version show-shared --location "$region" --gallery-unique-name "$gallery" \
+        --gallery-image-definition acl-1es-eval --gallery-image-version "$version" --query name)
+    [[ $version =~ ^[0-9.]+$ ]] || die 'Could not resolve the ACL gallery image'
+    echo "Azure Container Linux $version; AKS $cluster; pool $pool"
+    group_exists
+    if [[ $exists == false && -e $KUBECONFIG ]]; then die 'Lab group disappeared. Run down to clear stale local state.'; fi
+    if $with_local; then
+        python3 -c 'import sys; sys.exit(sys.version_info < (3,10))' || die 'Install Python >= 3.10'
+        [[ ${LOCAL_CLIENT_ID:-} =~ ^[a-fA-F0-9-]{36}$ && -s ${LOCAL_SECRET_FILE:-} && -r ${LOCAL_SECRET_FILE:-} ]] || die 'Set LOCAL_CLIENT_ID and LOCAL_SECRET_FILE (see README)'
+        tenant=$(query account show --query tenantId)
+        # Graph commands use the current tenant and don't take --subscription.
+        [[ $(az account show --query tenantId -o tsv) == "$tenant" ]] || die 'Select the lab subscription with az account set before looking up the local identity'
+        principal=$(az ad sp show --id "$LOCAL_CLIENT_ID" --query id -o tsv)
+        [[ $principal && $tenant ]] || die 'Cannot resolve local service principal'
+        if [[ $cmd == check ]]; then
+            (
+                tmp=$(mktemp -d)
+                trap 'rm -rf -- "$tmp"' EXIT
+                state=$tmp local_tools
+            )
+        fi
+    fi
+    if [[ ${AGENT_BINARY:-} ]]; then [[ -s $AGENT_BINARY ]] || die 'Cannot read AGENT_BINARY'; fi
+}
+
+prepare() {
+    mkdir -p "$state"
+    echo '*' > "$state/.gitignore"
+    if [[ ! -s $state/lab ]]; then
+        echo "$sub $region $rg $cluster $pool $vm $guest $size $version $owner $gallery" > "$state/lab"
+    fi
+    if [[ ! -f $key ]]; then ssh-keygen -q -t rsa -b 3072 -N '' -f "$key"; fi
+    fetch bootstrap.sh "$raw/scripts/bootstrap.sh" a9990f92cc888308b5997eb63546917d2c358199fca8c72f2bd42266aa38a284
+    fetch unbounded.tgz https://github.com/Azure/unbounded/releases/download/v0.21.0/kubectl-unbounded-linux-amd64.tar.gz \
+        468880f51a01880f6220b3b6f846d27d01a544b47c6a375dada3ca9c350d5db9
+    tar -xzf "$state/unbounded.tgz" -C "$state" kubectl-unbounded
+    if $with_local; then local_tools; fi
+}
+
+local_tools() {
+    fetch acl.py "$raw/hack/acl/acl.py" 63a0bd2d314ba76bf5f5d9537bde7f29e41bd7b152961fdf6ea985ee8a8365c5
+    fetch ukiboot.py "$raw/hack/acl/ukiboot.py" 91ecdde2cc18026f43cbe8719e4450d00f409d86f17c0240d5da0ec9899ed17a
+    qemu_ctl check
+}
+
+site() {
+    kubectl apply -f - <<EOF
+apiVersion: unbounded-cloud.io/v1alpha3
+kind: Site
+metadata: {name: $1}
+spec:
+  nodeCidrs: [$2]
+  podCidrAssignments: [{assignmentEnabled: true, cidrBlocks: [$3]}]
+  manageCniPlugin: true
+EOF
+}
+
+ensure_pool() {
+    local name=$1 status
+    shift
+    status=$(query aks nodepool list -g "$rg" --cluster-name "$cluster" --query "[?name=='$name'].provisioningState | [0]")
+    if [[ ! $status ]]; then
+        azlab aks nodepool add -g "$rg" --cluster-name "$cluster" -n "$name" --mode User "$@" -o none
+    elif [[ $status != Succeeded ]]; then
+        die "$name pool is $status; check az aks operation show-latest -g $rg -n $cluster before retrying"
+    fi
+}
+
+cluster_up() {
+    step "Provisioning $cluster (one system node, bring-your-own CNI)"
+    if [[ $exists == false ]]; then
+        azlab group create -n "$rg" -l "$region" --tags "aksFlexDev=$owner" -o none
+    fi
+    verify_owner
+    local vnet managed
+    vnet=$(query network vnet list -g "$rg" --query "[?name=='flex-net'].id | [0]")
+    if [[ ! $vnet ]]; then
+        azlab network vnet create -g "$rg" -n flex-net --address-prefixes 10.81.0.0/16 \
+            --subnet-name aks --subnet-prefixes 10.81.1.0/24 -o none
+    fi
+    subnet=$(query network vnet subnet show -g "$rg" --vnet-name flex-net -n aks --query id)
+    managed=$(query aks list -g "$rg" --query "[?name=='$cluster'].name | [0]")
+    if [[ ! $managed ]]; then
+        aks create -l "$region" --kubernetes-version 1.36.2 --network-plugin none --node-count 1 \
+            --node-vm-size "$size" --vnet-subnet-id "$subnet" --pod-cidr 10.83.0.0/16 \
+            --service-cidr 10.84.0.0/16 --dns-service-ip 10.84.0.10 --ssh-key-value "$key.pub" -o none
+    fi
+    aks get-credentials --admin --file "$KUBECONFIG" --overwrite-existing -o none
+    step 'Configuring Unbounded-Net and the FlexNodes pool'
+    "$state/kubectl-unbounded" install --kubeconfig "$KUBECONFIG"
+    # The Azure VM and managed nodes share a routed VNet and one Unbounded Site.
+    site azure-site 10.81.0.0/16 10.83.0.0/16
+    kubectl -n unbounded-system wait --for=create ds/unbounded-net-node --timeout=3m
+    # A stopped Flex VM still has an unavailable CNI pod until we resume it below.
+    kubectl wait --for=condition=Ready nodes -l kubernetes.azure.com/mode=system --timeout=5m
+    local k8s
+    k8s=$(aks show --query currentKubernetesVersion -o tsv)
+    ensure_pool "$pool" --vm-set-type FlexNodes --kubernetes-version "$k8s" --max-pods 250 --max-unavailable 1
+}
+
+gateway() {
+    step 'Connecting the QEMU site through the public WireGuard gateway'
+    ensure_pool pubgw --node-count 1 --node-vm-size "$size" --vnet-subnet-id "$subnet" \
+        --enable-node-public-ip --allowed-host-ports 51820-51899/udp --labels net.unbounded-cloud.io/gateway=public
+    site local-site 192.168.111.0/24 10.85.0.0/16
+    kubectl apply -f - <<'EOF'
+apiVersion: net.unbounded-cloud.io/v1alpha1
+kind: GatewayPool
+metadata: {name: flex-gw}
+spec:
+  type: External
+  nodeSelector: {net.unbounded-cloud.io/gateway: public}
+  tunnelProtocol: WireGuard
+---
+apiVersion: net.unbounded-cloud.io/v1alpha1
+kind: SiteGatewayPoolAssignment
+metadata: {name: flex-sites}
+spec:
+  sites: [azure-site, local-site]
+  gatewayPools: [flex-gw]
+  tunnelProtocol: WireGuard
+EOF
+    kubectl wait --for='jsonpath={.status.nodes[*].externalIPs[*]}' gatewaypool/flex-gw --timeout=5m
+}
+
+allow_ssh() {
+    local ip=${SSH_SOURCE_IP:-$(curl -4fsS --max-time 15 https://api.ipify.org)}
+    [[ $ip =~ ^[0-9]+(\.[0-9]+){3}$ ]] || die 'Set SSH_SOURCE_IP to your public IPv4 address'
+    step "Allowing SSH from $ip/32"
+    azlab network nsg rule create -g "$rg" --nsg-name flex-ssh -n dev-ssh --priority 110 \
+        --direction Inbound --protocol Tcp --access Allow --source-address-prefixes "$ip/32" --destination-port-ranges 22 -o none
+}
+
+azure_up() {
+    step "Provisioning $vm with ACL $version"
+    local identity
+    identity=$(query vm list -g "$rg" --query "[?name=='$vm'].identity.principalId | [0]")
+    if [[ ! $identity ]]; then
+        azlab network vnet subnet create -g "$rg" --vnet-name flex-net -n flex --address-prefixes 10.81.2.0/24 -o none
+        azlab network nsg create -g "$rg" -n flex-ssh -o none
+        # A bare core account on ACL can have /sbin/nologin. Provision access
+        # independently of the agent, so a failed join is still debuggable.
+        jq -n --arg key "$(cat "$key.pub")" '{ignition:{version:"3.4.0"},passwd:{users:[{
+          name:"core",shell:"/bin/bash",groups:["sudo","systemd-journal"],sshAuthorizedKeys:[$key]}]}}' > "$state/azure.ign"
+        azlab vm create -g "$rg" -n "$vm" --size "$size" --image "$image/Versions/$version" \
+            --vnet-name flex-net --subnet flex --nsg flex-ssh --public-ip-sku Standard --assign-identity \
+            --custom-data "$state/azure.ign" --admin-username core --ssh-key-values "$key.pub" -o none
+        identity=$(query vm show -g "$rg" -n "$vm" --query identity.principalId)
+    fi
+    allow_ssh
+    azure_ip=$(query vm show -d -g "$rg" -n "$vm" --query publicIps)
+    [[ $azure_ip ]] || die "No public IP on $vm; check VM power state"
+    echo "$azure_ip" > "$state/azure.ip"
+    grant "$identity"
+}
+
+grant() {
+    local assigned
+    assigned=$(query role assignment list --scope "$scope" --role "$role" --assignee-object-id "$1" \
+        --fill-principal-name false --fill-role-definition-name false --query '[0].id')
+    if [[ ! $assigned ]]; then
+        step "Granting Flex Node Agent Role on $pool"
+        azlab role assignment create --scope "$scope" --role "$role" --assignee-object-id "$1" \
+            --assignee-principal-type ServicePrincipal -o none
+    fi
+}
+
+connect() {
+    local host=$local_ip port=$local_port
+    if [[ $1 == azure ]]; then
+        [[ -s $state/azure.ip ]] || die 'Azure VM is not ready yet. Run up first.'
+        host=$(cat "$state/azure.ip"); port=22
+    elif [[ ! -e $state/local.qcow2 ]]; then
+        die 'Run add-local first'
+    fi
+    shift
+    ssh -i "$key" -p "$port" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=8 \
+        -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$state/known_hosts" "core@$host" "$@"
+}
+
+# Read the SSH stream directly: on some systems it's a socket and reopening
+# /dev/stdin fails. Only fixed, script-owned paths are passed here.
+upload() {
+    connect "$1" "sudo bash -c 'umask 077; cat > $2'" < "$3"
+}
+
+join() {
+    local target=$1 node=$2 deadline=$((SECONDS + 360)) digest attempt rc
+    local log=$state/$target-bootstrap.log
+    local auth=(--auth msi) agent=(--agent-version v0.5.0 --agent-sha256 b4bdfdb8f5fc843f7ccf802ac2a6b9fa0242faf21992be819ddfd9357cadbe2f)
+    step "Waiting for SSH on $node (try: $0 ssh $target)"
+    until connect "$target" 'sudo -n true' 2> "$state/$target-ssh.log"; do
+        if (( SECONDS >= deadline )); then cat "$state/$target-ssh.log" >&2; die "Check SSH and sudo on $node"; fi
+        sleep 5
+    done
+    if ! connect "$target" 'systemctl is-active --quiet aks-flex-node-agent'; then
+        step "Bootstrapping $node (log: $log)"
+        if [[ $target == local ]]; then
+            connect local 'sudo install -d -m 700 /etc/aks-flex-node/credentials'
+            upload local /etc/aks-flex-node/credentials/sp "$LOCAL_SECRET_FILE"
+            auth=(--auth service-principal --sp-tenant-id "$tenant" --sp-client-id "$LOCAL_CLIENT_ID" --sp-client-secret-file /etc/aks-flex-node/credentials/sp)
+        fi
+        if [[ ${AGENT_BINARY:-} ]]; then
+            cp "$AGENT_BINARY" "$state/aks-flex-node-linux-amd64"
+            tar -czf "$state/agent.tgz" -C "$state" aks-flex-node-linux-amd64
+            digest=$(sha256sum < "$state/agent.tgz")
+            upload "$target" /run/agent.tgz "$state/agent.tgz"
+            agent=(--agent-url file:///run/agent.tgz --agent-sha256 "${digest%% *}")
+        fi
+        upload "$target" /run/aks-flex-bootstrap.sh "$state/bootstrap.sh"
+        # Retry only the pool data fetch, before the agent starts mutating the host.
+        for attempt in {1..6}; do
+            if connect "$target" sudo bash /run/aks-flex-bootstrap.sh --fetch-bootstrap-data --cluster-resource-id "$aks_id" \
+                --agent-pool-name "$pool" "${auth[@]}" "${agent[@]}" 2>&1 | tee "$log"; then
+                break
+            else
+                rc=$?
+            fi
+            if (( attempt == 6 )) || ! grep -qF 'fetch bootstrap data returned HTTP status 403' "$log"; then
+                return "$rc"
+            fi
+            echo 'Waiting 30s for the pool role to propagate…' >&2
+            sleep 30
+        done
+    fi
+    step "Waiting for $node to be Ready"
+    kubectl wait --for=create "node/$node" --timeout=3m
+    kubectl wait --for=condition=Ready "node/$node" --timeout=5m
+}
+
+# Reuse the release's sparse gallery export and UKI first-boot support. Use
+# unprivileged QEMU networking instead of the harness's kind bridge and TAP.
+qemu_ctl() {
+    ACL_IMAGE_RESOURCE_GROUP=$rg ACL_IMAGE_SUBSCRIPTION=$sub ACL_IMAGE_VERSION=$version \
+    ACL_IMAGE_GALLERY_LOCATION=$region ACL_IMAGE_GALLERY_IMAGE=$image ACL_IMAGE_DIR=$state/images \
+    ACL_STATE_DIR=$state ACL_SUBNET=192.168.111 ACL_VM_CPUS=${LOCAL_CPUS:-4} ACL_VM_MEMORY=${LOCAL_MEMORY_MB:-4096} \
+        python3 -I - "$state" "$1" "$guest" "$local_port" <<'PY'
+import json, shutil, sys
+from pathlib import Path
+
+state, action, name, port = sys.argv[1:]
+sys.path.insert(0, state)
+import acl
+
+disk = acl.STATE / 'local.qcow2'
+pid = acl.STATE / 'qemu.pid'
+if acl.vm_running():
+    proc = Path('/proc') / pid.read_text().strip() / 'cmdline'
+    if str(disk).encode() not in proc.read_bytes():
+        acl.die('Stale qemu.pid: verify the old VM is gone and remove the PID file')
+    if action == 'stop':
+        acl.stop_vm()
+    sys.exit(0)
+if action == 'stop':
+    sys.exit(0)
+code, template = acl.ovmf_firmware()
+if action == 'check':
+    sys.exit(0)
+
+acl.NODE_NAME = name
+acl.GATEWAY = '192.168.111.2'  # QEMU user-mode host alias
+doc = acl.add_harness_access({'ignition': {'version': '3.4.0'}}, (acl.STATE / 'id_rsa.pub').read_text().strip())
+network = doc['storage']['files'][1]['contents']
+network['source'] = acl.data_url(f'''[Match]
+MACAddress={acl.mac_address()}
+[Network]
+Address={acl.VM_IP}/24
+Gateway={acl.GATEWAY}
+DNS=192.168.111.3
+''')
+ign = acl.STATE / 'local.ign'
+ign.write_text(json.dumps(doc))
+args = acl.first_boot_kargs(f'http://{acl.GATEWAY}:{acl.SERVE_PORT}/local.ign')
+acl.GATEWAY = '127.0.0.1'  # Only serve public boot settings on loopback.
+variables = acl.STATE / 'OVMF_VARS.fd'
+if not disk.exists():
+    hosts = acl.STATE / 'known_hosts'
+    if hosts.exists():
+        acl.run(['ssh-keygen', '-R', f'[127.0.0.1]:{port}', '-f', str(hosts)])
+    base = acl.gallery_image()
+    tmp = disk.with_suffix('.part')
+    acl.run(['qemu-img', 'create', '-q', '-f', 'qcow2', '-F', 'qcow2', '-b', str(base), str(tmp)])
+    acl.ukiboot.patch_firstboot_cmdline(tmp, args)
+    shutil.copyfile(template, variables)
+    tmp.replace(disk)
+
+def ssh_ready():
+    if not acl.vm_running():
+        acl.die(f'QEMU stopped; inspect {acl.STATE}/serial.log')
+    return acl.run(['ssh', '-p', port, '-o', 'ConnectTimeout=4', '-o', 'BatchMode=yes',
+                    '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=accept-new',
+                    '-o', f'UserKnownHostsFile={acl.STATE}/known_hosts', '-i', str(acl.STATE / 'id_rsa'),
+                    'core@127.0.0.1', 'true'], check=False, capture=True).returncode == 0
+
+with acl.FileServer({'local.ign': ign}):
+    acl.run(['qemu-system-x86_64', '-machine', 'q35', '-cpu', 'host', '-accel', 'kvm',
+             '-m', acl.VM_MEMORY, '-smp', acl.VM_CPUS, '-display', 'none', '-daemonize',
+             '-drive', f'if=pflash,format=raw,readonly=on,file={code}',
+             '-drive', f'if=pflash,format=raw,file={variables}',
+             '-drive', f'file={disk},format=qcow2,if=virtio',
+             '-netdev', f'user,id=net0,net=192.168.111.0/24,hostfwd=tcp:127.0.0.1:{port}-{acl.VM_IP}:22',
+             '-device', f'virtio-net-pci,netdev=net0,mac={acl.mac_address()}',
+             '-pidfile', str(pid), '-serial', f'file:{acl.STATE}/serial.log'])
+    acl.wait_until(f'SSH on {name}; inspect {acl.STATE}/serial.log', 360, ssh_ready)
+PY
+}
+
+status() {
+    echo "Region: $region   Group: $rg   Cluster: $cluster   ACL: $version"
+    echo "export KUBECONFIG='$KUBECONFIG'"
+    if [[ -s $state/azure.ip ]]; then echo "SSH: $0 ssh azure (core@$(cat "$state/azure.ip"))"; fi
+    if [[ -e $state/local.qcow2 ]]; then echo "SSH: $0 ssh local (core@$local_ip:$local_port)"; fi
+    if [[ -s $KUBECONFIG ]]; then
+        kubectl get nodes -o wide -L unbounded-cloud.io/site
+        kubectl get sites,gatewaypools
+    fi
+}
+
+case "$cmd" in
+    check) check ;;
+    up|add-local)
+        check
+        prepare
+        cluster_up
+        azure_up
+        join azure "$vm"
+        if $with_local; then
+            gateway
+            grant "$principal"
+            step "Starting $guest (console: $state/serial.log)"
+            qemu_ctl start
+            join local "$guest"
+        fi
+        status ;;
+    ssh) shift; trap - ERR; connect "$@" ;;
+    stop-local) if [[ -e $state/qemu.pid ]]; then qemu_ctl stop; fi ;;
+    status) status ;;
+    allow-ssh) verify_owner; allow_ssh ;;
+    down)
+        step "Removing lab $region / $rg"
+        group_exists
+        if [[ -e $state/qemu.pid ]]; then qemu_ctl stop; fi
+        if [[ $exists == true ]]; then azlab group delete -n "$rg" --yes; fi
+        rm -rf -- "$state" ;;
+esac
