@@ -37,6 +37,7 @@ key=$state/id_rsa
 raw=https://raw.githubusercontent.com/Azure/AKSFlexNode/v0.5.0
 local_ip=127.0.0.1
 local_port=2222
+proxy=()
 
 # Bind every command (including down) to the original subscription and names, even
 # if the user switches Azure CLI defaults between runs. Never source a state file.
@@ -197,7 +198,7 @@ cluster_up() {
     subnet=$(query network vnet subnet show -g "$rg" --vnet-name flex-net -n aks --query id)
     managed=$(query aks list -g "$rg" --query "[?name=='$cluster'].name | [0]")
     if [[ ! $managed ]]; then
-        aks create -l "$region" --kubernetes-version 1.36.2 --network-plugin none --node-count 1 \
+        aks create -l "$region" --enable-aad --kubernetes-version 1.36.2 --network-plugin none --node-count 1 \
             --node-vm-size "$size" --vnet-subnet-id "$subnet" --pod-cidr 10.83.0.0/16 \
             --service-cidr 10.84.0.0/16 --dns-service-ip 10.84.0.10 --ssh-key-value "$key.pub" -o none
     fi
@@ -281,16 +282,36 @@ grant() {
     fi
 }
 
+# Some networks allow SSH only over the VNet. Keep the key on the workstation;
+# the temporary system-pool pod only carries the encrypted SSH stream.
+private_ssh() {
+    local host
+    host=$(query vm show -d -g "$rg" -n "$vm" --query privateIps)
+    [[ $host =~ ^[0-9]+(\.[0-9]+){3}$ ]] || die "No private IPv4 address on $vm"
+    step "Using private SSH to $vm via AKS"
+    relay=flex-ssh-$$-$RANDOM
+    kubectl run "$relay" --image=busybox:1.36 --restart=Never \
+        --overrides='{"spec":{"automountServiceAccountToken":false,"activeDeadlineSeconds":7200,"nodeSelector":{"kubernetes.azure.com/mode":"system"}}}' \
+        --command -- sleep 7200 >&2
+    trap 'kubectl delete pod "$relay" --ignore-not-found --wait=false >&2 || true' EXIT
+    kubectl wait --for=condition=Ready "pod/$relay" --timeout=2m >&2
+    proxy=(-o "ProxyCommand=kubectl exec -i $relay -- nc $host %p")
+}
+
+prefer_private() { [[ ${SSH_VIA_AKS:-0} == 1 || -e $state/private-ssh ]]; }
+
 connect() {
     local host=$local_ip port=$local_port
+    local opts=()
     if [[ $1 == azure ]]; then
         [[ -s $state/azure.ip ]] || die 'Azure VM is not ready yet. Run up first.'
         host=$(cat "$state/azure.ip"); port=22
+        opts=("${proxy[@]}")
     elif [[ ! -e $state/local.qcow2 ]]; then
         die 'Run add-local first'
     fi
     shift
-    ssh -i "$key" -p "$port" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=8 \
+    ssh -i "$key" -p "$port" "${opts[@]}" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=12 \
         -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$state/known_hosts" "core@$host" "$@"
 }
 
@@ -305,7 +326,13 @@ join() {
     local log=$state/$target-bootstrap.log
     local auth=(--auth msi) agent=(--agent-version v0.5.0 --agent-sha256 b4bdfdb8f5fc843f7ccf802ac2a6b9fa0242faf21992be819ddfd9357cadbe2f)
     step "Waiting for SSH on $node (try: $0 ssh $target)"
+    if [[ $target == azure ]] && prefer_private; then private_ssh; fi
     until connect "$target" 'sudo -n true' 2> "$state/$target-ssh.log"; do
+        if [[ $target == azure && ${#proxy[@]} == 0 ]] && grep -qi 'timed out' "$state/$target-ssh.log"; then
+            private_ssh
+            touch "$state/private-ssh"
+            continue
+        fi
         if (( SECONDS >= deadline )); then cat "$state/$target-ssh.log" >&2; die "Check SSH and sudo on $node"; fi
         sleep 5
     done
@@ -448,10 +475,14 @@ case "$cmd" in
             join local "$guest"
         fi
         status ;;
-    ssh) shift; trap - ERR; connect "$@" ;;
+    ssh)
+        shift
+        if [[ $1 == azure ]] && prefer_private; then private_ssh; fi
+        trap - ERR
+        connect "$@" ;;
     stop-local) if [[ -e $state/qemu.pid ]]; then qemu_ctl stop; fi ;;
     status) status ;;
-    allow-ssh) verify_owner; allow_ssh ;;
+    allow-ssh) verify_owner; allow_ssh; rm -f "$state/private-ssh" ;;
     down)
         step "Removing lab $region / $rg"
         group_exists

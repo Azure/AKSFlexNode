@@ -1,6 +1,6 @@
 # AKS Flex Node dev lab
 
-Bring up a public AKS cluster and an **Azure Container Linux (ACL)** VM in one VNet.
+Bring up a public AKS cluster with Microsoft Entra ID and an **Azure Container Linux (ACL)** VM in one VNet.
 Optionally join a second ACL VM running locally to the **same FlexNodes pool**.
 Both use the same gallery build and `core` SSH account. ACL support is experimental.
 
@@ -87,6 +87,9 @@ kubectl delete pod flex-smoke
 
 - **SSH:** `allow-ssh` refreshes the Azure SSH rule after an IP change. It uses
   `api.ipify.org` unless you set `SSH_SOURCE_IP` to your public IPv4 address.
+  If direct SSH times out during `up`, the script remembers to use a temporary AKS
+  pod for private SSH until `allow-ssh` runs. Force this route with
+  `SSH_VIA_AKS=1 ./aks-flex-dev.sh ssh azure`. The pod exits after two hours at most.
   Check `.aks-flex-dev/{azure,local}-ssh.log` and `serial.log` (local console).
 - **Join:** the script retries a 403 fetching pool data while roles propagate. Check
   `.aks-flex-dev/{azure,local}-bootstrap.log` for the last attempt. For a partial
