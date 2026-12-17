@@ -582,6 +582,7 @@
       "anchors": [
         "add-the-local-vm",
         "aks-flex-node-dev-lab",
+        "choose-or-upgrade-the-agent",
         "debug-and-clean-up",
         "quick-start",
         "ssh-from-corpnet"

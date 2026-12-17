@@ -8,11 +8,19 @@ usage() {
 aks-flex-dev.sh check [--with-local]  Check tools, subscription and gallery access
                 up [--with-local]     Create or resume the lab
                 add-local             Add/resume the QEMU node
+                upgrade azure|local|all SOURCE
+                                      Switch running agents in place
                 stop-local            Stop QEMU, keeping its disk and the Azure lab
                 ssh azure|local [cmd] Open a shell or run a command as core
                 allow-ssh             Refresh or change the Azure SSH rule
                 status                Show nodes, sites and SSH endpoints
                 down                  Delete this lab, including its dedicated resource group
+
+Choose one agent source for check/up/add-local (default: v0.5.0), required for upgrade:
+  --version TAG|latest   Published AKSFlexNode release
+  --source DIR           Build a local checkout, including uncommitted edits
+  --ref REF              Build a GitHub branch, tag or commit in a temporary checkout
+  --binary FILE          Prebuilt Linux amd64 agent (also accepts AGENT_BINARY)
 
 SSH source for check, up, add-local and allow-ssh (remembered after applying):
   --corpnet   CorpNetPublic service tag, without a public IP lookup
@@ -27,20 +35,35 @@ trap 'echo "Failed: $phase (line $LINENO). Fix the error and rerun; see README.m
 cmd=${1:-help}
 with_local=false
 ssh_mode=
+selector=
+selection=
 case "$cmd" in
-    check|up|add-local|allow-ssh)
+    check|up|add-local|allow-ssh|upgrade)
+        shift
+        if [[ $cmd == upgrade ]]; then
+            case ${1:-} in azure|local|all) target=$1; shift;; *) die 'Specify upgrade azure, local or all';; esac
+        fi
         if [[ $cmd == add-local ]]; then with_local=true; fi
-        for arg in "${@:2}"; do
-            case "$arg" in
+        while (( $# )); do
+            case "$1" in
                 --with-local)
                     [[ $cmd == up || $cmd == check ]] || die "Unexpected --with-local for $cmd"
                     with_local=true ;;
                 --corpnet|--my-ip)
+                    [[ $cmd != upgrade ]] || die 'Use allow-ssh to change the SSH rule'
                     [[ ! $ssh_mode ]] || die 'Choose one SSH source: --corpnet or --my-ip'
-                    ssh_mode=$arg ;;
+                    ssh_mode=$1 ;;
+                --version|--source|--ref|--binary)
+                    [[ $cmd != allow-ssh ]] || die 'allow-ssh does not select an agent'
+                    [[ ! $selector ]] || die 'Choose only one agent source'
+                    [[ ${2:-} && $2 != -* ]] || die "Missing value for $1"
+                    selector=$1; selection=$2; shift ;;
                 *) die "Unexpected option for $cmd (see --help)" ;;
             esac
-        done ;;
+            shift
+        done
+        if [[ ! $selector && ${AGENT_BINARY:-} ]]; then selector=--binary; selection=$AGENT_BINARY; fi
+        if [[ $cmd == upgrade && ! $selector ]]; then die 'Choose --version, --source, --ref or --binary'; fi ;;
     ssh) [[ ${2:-} == azure || ${2:-} == local ]] || die 'Specify ssh azure or ssh local' ;;
     status|stop-local|down) [[ $# == 1 ]] || die "Unexpected arguments for $cmd" ;;
     help|-h|--help) usage; exit 0 ;;
@@ -54,6 +77,15 @@ fi
 export KUBECONFIG=$state/kubeconfig
 key=$state/id_rsa
 raw=https://raw.githubusercontent.com/Azure/AKSFlexNode/v0.5.0
+agent_bin=/opt/unbounded/agent/bin/aks-flex-node
+member=aks-flex-node-linux-amd64
+work=
+relay=
+cleanup() {
+    if [[ $work ]]; then rm -rf -- "$work"; fi
+    if [[ $relay ]]; then kubectl delete pod "$relay" --ignore-not-found --wait=false >&2 || true; fi
+}
+trap cleanup EXIT
 local_ip=127.0.0.1
 local_port=2222
 proxy=()
@@ -156,7 +188,78 @@ check() {
             )
         fi
     fi
-    if [[ ${AGENT_BINARY:-} ]]; then [[ -s $AGENT_BINARY ]] || die 'Cannot read AGENT_BINARY'; fi
+}
+
+build_agent() {
+    local tree=$1 revision pkg=github.com/Azure/AKSFlexNode/pkg/cmd/version
+    [[ -f $tree/go.mod && -f $tree/scripts/bootstrap.sh ]] || die 'Expected the root of an AKSFlexNode checkout'
+    revision=$(git -C "$tree" rev-parse --short=12 HEAD)
+    if [[ $(git -C "$tree" status --porcelain) ]]; then revision+=-dirty; fi
+    step "Building Linux amd64 agent at $revision"
+    # No wall-clock build stamp: unchanged sources should yield the same digest.
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOWORK=off go -C "$tree" build -trimpath -buildvcs=false \
+        -ldflags "-s -w -X $pkg.Version=dev -X $pkg.GitCommit=$revision" -o "$work/$member" ./cmd/aks-flex-node
+    bootstrap=$tree/scripts/bootstrap.sh
+}
+
+prepare_agent() {
+    local base digest commit tree
+    work=$(mktemp -d)
+    bootstrap=$work/bootstrap.sh
+    archive=$work/agent.tgz
+    case $selector in
+        --ref|--source)
+            if ! command -v go >/dev/null || ! command -v git >/dev/null; then die 'Building the agent requires Go and Git'; fi
+            tree=$selection
+            agent_origin=checkout
+            if [[ $selector == --ref ]]; then
+                git check-ref-format "refs/heads/$selection" || die 'Invalid Git ref'
+                step "Resolving Azure/AKSFlexNode ref $selection"
+                tree=$work/repo
+                # Include history so abbreviated commit IDs resolve as well as branch names.
+                git clone -q --no-checkout https://github.com/Azure/AKSFlexNode.git "$tree"
+                commit=$(git -C "$tree" rev-parse -q --verify "refs/remotes/origin/$selection^{commit}" ||
+                    git -C "$tree" rev-parse --verify --end-of-options "$selection^{commit}") || die "Unknown ref: $selection"
+                git -C "$tree" checkout -q --detach "$commit"
+                agent_origin=ref:$selection
+            fi
+            build_agent "$tree" ;;
+        --binary)
+            [[ -s $selection && -f $selection ]] || die 'Cannot read the selected agent binary'
+            cp -- "$selection" "$work/$member"
+            agent_origin=binary ;;
+        *)
+            selection=${selection:-v0.5.0}
+            if [[ $selection == latest ]]; then
+                selection=$(curl -fsSL --retry 3 https://api.github.com/repos/Azure/AKSFlexNode/releases/latest | jq -er .tag_name)
+            fi
+            [[ $selection =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]] || die 'Expected a release tag like v0.5.0 or latest'
+            printf '%s\n' v0.3.0 "$selection" | sort -VC || die 'Use v0.3.0 or later for Azure Container Linux'
+            step "Preparing AKSFlexNode $selection"
+            agent_origin=release:$selection
+            base=https://github.com/Azure/AKSFlexNode/releases/download/$selection
+            digest=$(curl -fsSL --retry 3 "$base/checksums.txt" | awk -v file="$member.tar.gz" '$2==file {print $1}')
+            [[ $digest =~ ^[a-f0-9]{64}$ ]] || die "No SHA-256 for $member.tar.gz in $selection"
+            if [[ $selection == v0.5.0 && $digest != b4bdfdb8f5fc843f7ccf802ac2a6b9fa0242faf21992be819ddfd9357cadbe2f ]]; then
+                die 'Release checksum differs from the pinned v0.5.0 digest'
+            fi
+            state=$work fetch agent.tgz "$base/$member.tar.gz" "$digest"
+            if [[ $cmd != upgrade && $selection != v0.5.0 ]]; then
+                curl -fsSL --retry 3 "https://raw.githubusercontent.com/Azure/AKSFlexNode/$selection/scripts/bootstrap.sh" -o "$bootstrap"
+            fi ;;
+    esac
+    if [[ $cmd != upgrade ]]; then
+        if [[ ! -f $bootstrap ]]; then
+            state=$work fetch bootstrap.sh "$raw/scripts/bootstrap.sh" a9990f92cc888308b5997eb63546917d2c358199fca8c72f2bd42266aa38a284
+        fi
+        bash -n "$bootstrap"
+    fi
+    if [[ ! -f $archive ]]; then
+        chmod 700 "$work/$member"
+        tar -czf "$archive" -C "$work" "$member"
+    fi
+    archive_sha=$(sha256sum < "$archive" | cut -d' ' -f1)
+    binary_sha=$(tar -xOzf "$archive" "$member" | sha256sum | cut -d' ' -f1)
 }
 
 prepare() {
@@ -166,7 +269,9 @@ prepare() {
         echo "$sub $region $rg $cluster $pool $vm $guest $size $version $owner $gallery" > "$state/lab"
     fi
     if [[ ! -f $key ]]; then ssh-keygen -q -t rsa -b 3072 -N '' -f "$key"; fi
-    fetch bootstrap.sh "$raw/scripts/bootstrap.sh" a9990f92cc888308b5997eb63546917d2c358199fca8c72f2bd42266aa38a284
+    # Validate new labs before spending on Azure. On resume, defer downloads
+    # and compilation until we know a host actually needs to join.
+    if [[ ! -s $KUBECONFIG ]]; then prepare_agent; fi
     fetch unbounded.tgz https://github.com/Azure/unbounded/releases/download/v0.21.0/kubectl-unbounded-linux-amd64.tar.gz \
         468880f51a01880f6220b3b6f846d27d01a544b47c6a375dada3ca9c350d5db9
     tar -xzf "$state/unbounded.tgz" -C "$state" kubectl-unbounded
@@ -314,11 +419,11 @@ private_ssh() {
     host=$(query vm show -d -g "$rg" -n "$vm" --query privateIps)
     [[ $host =~ ^[0-9]+(\.[0-9]+){3}$ ]] || die "No private IPv4 address on $vm"
     step "Using private SSH to $vm via AKS"
-    relay=flex-ssh-$$-$RANDOM
-    kubectl run "$relay" --image=busybox:1.36 --restart=Never \
+    local pod=flex-ssh-$$-$RANDOM
+    kubectl run "$pod" --image=busybox:1.36 --restart=Never \
         --overrides='{"spec":{"automountServiceAccountToken":false,"activeDeadlineSeconds":7200,"nodeSelector":{"kubernetes.azure.com/mode":"system"}}}' \
         --command -- sleep 7200 >&2
-    trap 'kubectl delete pod "$relay" --ignore-not-found --wait=false >&2 || true' EXIT
+    relay=$pod
     kubectl wait --for=condition=Ready "pod/$relay" --timeout=2m >&2
     proxy=(-o "ProxyCommand=kubectl exec -i $relay -- nc $host %p")
 }
@@ -347,9 +452,9 @@ upload() {
 }
 
 join() {
-    local target=$1 node=$2 deadline=$((SECONDS + 360)) digest attempt rc
+    local target=$1 node=$2 deadline=$((SECONDS + 360)) attempt rc
     local log=$state/$target-bootstrap.log
-    local auth=(--auth msi) agent=(--agent-version v0.5.0 --agent-sha256 b4bdfdb8f5fc843f7ccf802ac2a6b9fa0242faf21992be819ddfd9357cadbe2f)
+    local auth=(--auth msi)
     step "Waiting for SSH on $node (try: $0 ssh $target)"
     if [[ $target == azure ]] && prefer_private; then private_ssh; fi
     until connect "$target" 'sudo -n true' 2> "$state/$target-ssh.log"; do
@@ -362,24 +467,19 @@ join() {
         sleep 5
     done
     if ! connect "$target" 'systemctl is-active --quiet aks-flex-node-agent'; then
+        if [[ ! $work ]]; then prepare_agent; fi
         step "Bootstrapping $node (log: $log)"
         if [[ $target == local ]]; then
             connect local 'sudo install -d -m 700 /etc/aks-flex-node/credentials'
             upload local /etc/aks-flex-node/credentials/sp "$LOCAL_SECRET_FILE"
             auth=(--auth service-principal --sp-tenant-id "$tenant" --sp-client-id "$LOCAL_CLIENT_ID" --sp-client-secret-file /etc/aks-flex-node/credentials/sp)
         fi
-        if [[ ${AGENT_BINARY:-} ]]; then
-            cp "$AGENT_BINARY" "$state/aks-flex-node-linux-amd64"
-            tar -czf "$state/agent.tgz" -C "$state" aks-flex-node-linux-amd64
-            digest=$(sha256sum < "$state/agent.tgz")
-            upload "$target" /run/agent.tgz "$state/agent.tgz"
-            agent=(--agent-url file:///run/agent.tgz --agent-sha256 "${digest%% *}")
-        fi
-        upload "$target" /run/aks-flex-bootstrap.sh "$state/bootstrap.sh"
+        upload "$target" /run/agent.tgz "$archive"
+        upload "$target" /run/aks-flex-bootstrap.sh "$bootstrap"
         # Retry only the pool data fetch, before the agent starts mutating the host.
         for attempt in {1..6}; do
             if connect "$target" sudo bash /run/aks-flex-bootstrap.sh --fetch-bootstrap-data --cluster-resource-id "$aks_id" \
-                --agent-pool-name "$pool" "${auth[@]}" "${agent[@]}" 2>&1 | tee "$log"; then
+                --agent-pool-name "$pool" "${auth[@]}" --agent-url file:///run/agent.tgz --agent-sha256 "$archive_sha" 2>&1 | tee "$log"; then
                 break
             else
                 rc=$?
@@ -390,10 +490,63 @@ join() {
             echo 'Waiting 30s for the pool role to propagate…' >&2
             sleep 30
         done
+        echo "$binary_sha $agent_origin" > "$state/$target-agent"
+        connect "$target" sudo rm -f /run/agent.tgz /run/aks-flex-bootstrap.sh
+    elif [[ $selector ]]; then
+        echo "$node is already running. Use 'upgrade $target' to change its agent."
     fi
     step "Waiting for $node to be Ready"
     kubectl wait --for=create "node/$node" --timeout=3m
     kubectl wait --for=condition=Ready "node/$node" --timeout=5m
+}
+
+upgrade_node() {
+    local dest=$1 node=$2 current dir log=$state/$1-upgrade.log
+    step "Checking $node against $agent_origin"
+    if [[ $dest == azure ]] && prefer_private; then private_ssh; fi
+    current=$(connect "$dest" "sudo -n systemctl is-active --quiet aks-flex-node-agent && sudo -n sha256sum /proc/\$(systemctl show -p MainPID --value aks-flex-node-agent)/exe") ||
+        die "Cannot inspect running agent on $node. Check '$0 ssh $dest' and the service."
+    if [[ ${current%% *} == "$binary_sha" ]]; then
+        echo 'Already running this exact binary; skipping activation.'
+    else
+        step "Activating $agent_origin on $node (log: $log)"
+        dir=$(connect "$dest" sudo -n mktemp -d /var/tmp/aks-flex.XXXXXXXX)
+        [[ $dir =~ ^/var/tmp/aks-flex\.[a-zA-Z0-9]{8}$ ]] || die "Unexpected staging directory on $node"
+        upload "$dest" "$dir/agent.tgz" "$archive"
+        # The candidate owns the blue/green switch, service restart and worker sync.
+        connect "$dest" sudo -n bash -s -- "$dir" "$archive_sha" "$binary_sha" "$member" 2>&1 <<'REMOTE' | tee "$log"
+set -euo pipefail
+trap 'rm -rf -- "$1"' EXIT
+cd "$1"
+echo "$2  agent.tgz" | sha256sum -c -
+tar -xOzf agent.tgz "$4" > candidate
+echo "$3  candidate" | sha256sum -c -
+chmod 700 candidate
+./candidate version
+./candidate agent-upgrade --preflight
+./candidate agent-upgrade
+systemctl is-active aks-flex-node-agent
+pid=$(systemctl show -p MainPID --value aks-flex-node-agent)
+echo "$3  /proc/$pid/exe" | sha256sum -c -
+REMOTE
+        echo "$binary_sha $agent_origin" > "$state/$dest-agent"
+    fi
+    kubectl wait --for=condition=Ready "node/$node" --timeout=5m
+    agent_status "$dest"
+}
+
+agent_status() {
+    local dest=$1 info hash saved origin=unknown
+    if ! info=$(connect "$dest" "sudo -n sha256sum $agent_bin && sudo -n $agent_bin version" 2>/dev/null); then
+        echo "Agent ($dest): unavailable over SSH"
+        return
+    fi
+    hash=${info%% *}
+    if [[ -s $state/$dest-agent ]]; then
+        read -r saved origin < "$state/$dest-agent"
+        if [[ $saved != "$hash" ]]; then origin=unknown; fi
+    fi
+    awk -v dest="$dest" -v origin="$origin" '/^Version:/ {v=$2} /^Git Commit:/ {print "Agent (" dest "): " v "  commit: " $3 "  source: " origin}' <<< "$info"
 }
 
 # Reuse the release's sparse gallery export and UKI first-boot support. Use
@@ -476,8 +629,15 @@ PY
 status() {
     echo "Region: $region   Group: $rg   Cluster: $cluster   ACL: $version   SSH: $ssh_mode"
     echo "export KUBECONFIG='$KUBECONFIG'"
-    if [[ -s $state/azure.ip ]]; then echo "SSH: $0 ssh azure (core@$(cat "$state/azure.ip"))"; fi
-    if [[ -e $state/local.qcow2 ]]; then echo "SSH: $0 ssh local (core@$local_ip:$local_port)"; fi
+    if [[ -s $state/azure.ip ]]; then
+        echo "SSH: $0 ssh azure (core@$(cat "$state/azure.ip"))"
+        if [[ $cmd == status && ${SSH_VIA_AKS:-0} == 1 ]]; then private_ssh; fi
+        agent_status azure
+    fi
+    if [[ -e $state/local.qcow2 ]]; then
+        echo "SSH: $0 ssh local (core@$local_ip:$local_port)"
+        agent_status local
+    fi
     if [[ -s $KUBECONFIG ]]; then
         kubectl get nodes -o wide -L unbounded-cloud.io/site
         kubectl get sites,gatewaypools
@@ -485,7 +645,12 @@ status() {
 }
 
 case "$cmd" in
-    check) check ;;
+    check) check; if [[ $selector ]]; then prepare_agent; fi ;;
+    upgrade)
+        if [[ $target == local && ! -e $state/local.qcow2 ]]; then die 'Run add-local first'; fi
+        prepare_agent
+        if [[ $target != local ]]; then upgrade_node azure "$vm"; fi
+        if [[ $target == local || ( $target == all && -e $state/local.qcow2 ) ]]; then upgrade_node local "$guest"; fi ;;
     up|add-local)
         check
         prepare

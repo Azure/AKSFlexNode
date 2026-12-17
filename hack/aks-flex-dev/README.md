@@ -12,8 +12,8 @@ AKS system node ── Azure Flex VM      (two billable Azure VMs)
 
 ## Quick start
 
-Copy `aks-flex-dev.sh` into a writable directory on **Linux x86_64**. It downloads
-checksummed AKSFlexNode v0.5.0 and Unbounded v0.21.0 tools. You need Bash, Azure CLI
+Copy `aks-flex-dev.sh` into a writable directory on **Linux x86_64**. It defaults to
+AKSFlexNode v0.5.0 and Unbounded v0.21.0. You need Bash, Azure CLI
 2.90+, kubectl 1.31+ (prefer 1.36), jq, curl, tar, OpenSSH and GNU coreutils.
 
 ```bash
@@ -41,10 +41,39 @@ Defaults: `rg-aksflex-dev`, `aks-flex-dev`, `aksflexnodes`, `Standard_D4s_v6`, A
 Use a **new, dedicated group**. Keep `.aks-flex-dev/` private and beside the script:
 it holds the pinned settings, SSH key, admin kubeconfig, downloads and optional VM disk.
 Share only the script and README. `ACL_GALLERY` is saved on the first `up`.
-To try a local agent build, set `AGENT_BINARY` to a static Linux amd64 executable
-before joining. Rerunning `up` skips active agents; it doesn't upgrade them.
 
-### SSH from CorpNet
+## Choose or upgrade the agent
+
+Use one of these options on `check`, `up`, `add-local` or `upgrade`. `check` prepares
+the selected agent without deploying it. `up` and `add-local` skip active agents.
+
+| Option | Agent source |
+| --- | --- |
+| `--version v0.5.0` | Published release (ACL: v0.3.0 or newer), checked against `checksums.txt`. `latest` resolves the latest stable release. |
+| `--source DIR` | Local AKSFlexNode repository root, including uncommitted edits. |
+| `--ref REF` | Branch, tag or commit from `Azure/AKSFlexNode` on GitHub, built in a temporary checkout. |
+| `--binary FILE` | Prebuilt static Linux amd64 agent. `AGENT_BINARY` still works when no flag is given. |
+
+Only source builds need Git and Go (version in the checkout's `go.mod`). The lab
+keeps its ACL provisioning helpers and Unbounded-Net pinned independently.
+
+```bash
+# From hack/aks-flex-dev, choose one command for a running lab:
+./aks-flex-dev.sh upgrade azure --source ../..
+./aks-flex-dev.sh upgrade azure --ref main
+./aks-flex-dev.sh upgrade local --binary /path/to/aks-flex-node-linux-amd64
+./aks-flex-dev.sh upgrade all --version v0.5.0
+./aks-flex-dev.sh status
+```
+
+`upgrade` runs the candidate's preflight and native blue/green activation over SSH,
+then checks the running executable and node readiness. Identical binaries skip the
+restart. `all` updates Azure first, then the local VM if configured; start it first
+if stopped. A failure stops the sequence. See `.aks-flex-dev/<target>-upgrade.log`.
+`status` reports the installed version and commit over SSH; source is `unknown` if
+the lab has no matching deployment record.
+
+## SSH from CorpNet
 
 By default, the lab allows TCP 22 from your public IPv4 address (`SSH_SOURCE_IP`
 or `api.ipify.org`). Use `./aks-flex-dev.sh up --corpnet` to allow the Azure
