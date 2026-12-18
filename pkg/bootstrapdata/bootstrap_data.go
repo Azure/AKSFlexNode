@@ -214,6 +214,7 @@ func fetch(ctx context.Context, options Options, deps dependencies) (*Data, erro
 			Cloud:            clientOptions.Cloud,
 			Retry:            retryOptions,
 			Transport:        limitedResponseTransport{inner: transport, bearerToken: &bearerToken},
+			PerCallPolicies:  []policy.Policy{bootstrapDataRequestBodyPolicy{}},
 			PerRetryPolicies: []policy.Policy{&retryAfterJitterPolicy{jitter: deps.retryJitter}},
 		},
 		DisableRPRegistration: true,
@@ -227,7 +228,6 @@ func fetch(ctx context.Context, options Options, deps dependencies) (*Data, erro
 		clusterID.ResourceGroupName,
 		clusterID.Name,
 		options.AgentPoolName,
-		armcontainerservice.ListBootstrapDataRequest{},
 		nil,
 	)
 	if err != nil {
@@ -273,6 +273,16 @@ func fetch(ctx context.Context, options Options, deps dependencies) (*Data, erro
 		CACertData:     caCertData,
 		raw:            append(json.RawMessage(nil), raw...),
 	}, nil
+}
+
+type bootstrapDataRequestBodyPolicy struct{}
+
+func (bootstrapDataRequestBodyPolicy) Do(request *policy.Request) (*http.Response, error) {
+	// Preserve the JSON body for older API versions; the current SDK omits it.
+	if err := runtime.MarshalAsJSON(request, struct{}{}); err != nil {
+		return nil, fmt.Errorf("marshal bootstrap-data request: %w", err)
+	}
+	return request.Next()
 }
 
 func bootstrapDataRetryOptions() policy.RetryOptions {
