@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-18
+
+### Added
+
+- Enable Gantry artifact streaming on running Flex workers without restarting the worker container, rebooting the host, or resetting the node. When Gantry requests NBD devices on a worker, the host agent prepares and persists the NBD kernel module (`nbds_max=1024`), adds narrowly scoped live device permissions and bind mounts into running `nspawn` workers, verifies device access and worker identity, and refreshes persistent worker configuration. Supports `nspawn` and `none` isolation modes as well as containerized host agents, leaves non-streaming workers unchanged, and preserves device access for running streamed workloads ([#514](https://github.com/Azure/AKSFlexNode/pull/514)).
+
 ## [0.5.0] - 2026-12-10
 
 ### Added
@@ -77,7 +83,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Made release publishing safe to rerun for an existing tag ([#304](https://github.com/Azure/AKSFlexNode/pull/304)).
 
-[Unreleased]: https://github.com/Azure/AKSFlexNode/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/Azure/AKSFlexNode/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/Azure/AKSFlexNode/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/Azure/AKSFlexNode/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Azure/AKSFlexNode/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Azure/AKSFlexNode/compare/v0.2.0...v0.3.0
