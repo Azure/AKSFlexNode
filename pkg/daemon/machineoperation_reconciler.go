@@ -241,6 +241,7 @@ func (h *machineOperationHandlers) restartNode(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("resolve goal state for node restart: %w", err)
 		}
+		active.State.restoreNSpawnInstanceType(resolved.GoalState.NodeStart.Kubelet.NodeLabels)
 		input.Node.GoalState = resolved.GoalState
 		input.Archives = resolved.ContainerImageArchives
 	}

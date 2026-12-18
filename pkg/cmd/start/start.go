@@ -131,12 +131,10 @@ func runStart(ctx context.Context, cfg *config.Config) error {
 		if err != nil {
 			return fmt.Errorf("bootstrap failed to resolve goal state: %w", err)
 		}
+		daemon.PrepareWorkerConfig(ctx, logger, state, resolved)
 		input.Node.Config = resolved.AgentConfig
 		input.Node.GoalState = resolved.GoalState
 		input.Archives = resolved.ContainerImageArchives
-		if cfg.Bootstrap.Isolation == isolation.ModeNone || cfg.Bootstrap.Isolation == isolation.ModeContainer {
-			state.NodeConfig = resolved.AgentConfig.DeepCopy()
-		}
 	}
 
 	save := hostnode.Func("save-daemon-state", func(ctx context.Context) error {
