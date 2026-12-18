@@ -169,8 +169,12 @@ Every container runs
    `/etc/unbounded`, `/var/lib/machines`, `/var/lib/unbounded`,
    `/var/log/aks-flex-node`, `/run`, and `/opt/unbounded`
 3. mounts the install's settings read-only at their own path
-4. on a host with Arc, mounts `/var/opt/azcmagent/tokens` read-only at its own
-   path, for the challenge files Arc's identity endpoint has its clients read
+4. on a host with Azure Arc, mounts two paths read-only at their original locations:
+   - `/opt/azcmagent/bin/himds`: without the host's identity endpoint environment
+     variables, MSAL checks for this file to select Arc instead of Azure VM IMDS.
+     MSAL reaches the host service at `127.0.0.1:40342` over `--net-host`.
+   - `/var/opt/azcmagent/tokens`: the challenge files Arc's identity endpoint
+     asks its clients to read
 5. logs the agent's version, the host, its SELinux context, and its PID
    namespace, and checks that the host's `machinectl` answers over D-Bus
 
