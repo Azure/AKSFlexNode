@@ -1708,10 +1708,12 @@ def check_machine_lifecycle(checks: Checks, reboot: bool) -> None:
                   (shell.stdout + shell.stderr).strip())
 
     leader = machine_leader(machine)
-    # The VM has no Arc, so this restart's container also checks the mount of Arc's challenge
-    # files, which the entrypoint makes on a host with Arc, from a stand-in written before it.
+    # This VM has no Arc. Stand in for the file MSAL checks for discovery and
+    # the challenge directory the SDK reads once it has selected Arc.
+    himds = "/opt/azcmagent/bin/himds"
     arc_tokens = "/var/opt/azcmagent/tokens"
     challenge = secrets.token_hex(8)
+    ssh(f"sudo mkdir /opt/azcmagent && sudo install -D -m 0755 /dev/null {himds}")
     ssh(f"sudo install -D -m 0640 /dev/stdin {arc_tokens}/aclc-probe.key", input=challenge)
     make_room_for_agent_starts(1)
     log(f"restarting {AGENT_UNIT} while {machine} runs (leader pid {leader})")
@@ -1719,6 +1721,8 @@ def check_machine_lifecycle(checks: Checks, reboot: bool) -> None:
     wait_for_agent()
     checks.expect(machine_state(machine) == "running" and machine_leader(machine) == leader,
                   f"{machine} kept running, with the same leader, while the agent's container restarted")
+    checks.expect(agent(f"test {himds} -ef /host{himds} && ! touch {himds}", check=False).returncode == 0,
+                  "the agent's container sees the host's himds read-only at MSAL's discovery path")
     # A file Arc writes after the container starts shows through the mount too.
     ssh(f"sudo install -m 0640 /dev/stdin {arc_tokens}/aclc-later.key", input=challenge)
     seen = agent(f"cat {arc_tokens}/aclc-probe.key {arc_tokens}/aclc-later.key", check=False).stdout
@@ -1726,6 +1730,7 @@ def check_machine_lifecycle(checks: Checks, reboot: bool) -> None:
     checks.expect(seen == challenge * 2 and read_only,
                   "the agent's container reads the host's Arc challenge files, read-only, at their own path",
                   f"read {seen!r}, read-only {read_only}")
+    ssh(f"sudo rm -f {himds} && sudo rmdir /opt/azcmagent/bin /opt/azcmagent")
     ssh("sudo rm -rf /var/opt/azcmagent", check=False)
 
     # A container that won't stop still stops with its unit, though systemd only kills ctr: its
@@ -1756,6 +1761,8 @@ def check_machine_lifecycle(checks: Checks, reboot: bool) -> None:
                   scope)
     ssh(f"sudo systemctl start {AGENT_UNIT}")
     wait_for_agent()
+    checks.expect(agent(f"test ! -e {himds}", check=False).returncode == 0,
+                  "the agent's container has no himds on a host without Arc")
     checks.expect(machine_state(machine) == "running" and machine_leader(machine) == leader,
                   f"the agent's container started again in its scope, and {machine} kept running")
 

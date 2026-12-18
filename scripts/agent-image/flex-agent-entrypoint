@@ -58,15 +58,17 @@ for dir in "${host_dirs[@]}"; do
     $mount --rbind "$source" "$dir"
     $mount --make-rslave "$dir"
 done
-# The install's settings, read-only, for the image the host's provisioning names.
-settings=/etc/sysconfig/aks-flex-node-container
-settings_source=$(host_path "$settings")
-if [[ -f $settings_source ]]; then
-    mkdir -p "$(dirname "$settings")"
-    touch "$settings"
-    $mount --bind "$settings_source" "$settings"
-    $mount -o remount,bind,ro "$settings"
-fi
+# Mount the install's image settings and, on Arc hosts, the file MSAL checks
+# to discover Arc instead of Azure VM IMDS. MSAL doesn't run himds.
+for file in /etc/sysconfig/aks-flex-node-container /opt/azcmagent/bin/himds; do
+    source=$(host_path "$file")
+    if [[ -f $source ]]; then
+        mkdir -p "$(dirname "$file")"
+        touch "$file"
+        $mount --bind "$source" "$file"
+        $mount -o remount,bind,ro "$file"
+    fi
+done
 # Arc's identity endpoint, which the agent's credentials reach over the host's network, answers
 # with a challenge file here that the client reads. Read-only: only Arc writes it. Only on a host
 # with Arc; files Arc writes later show through the mount.
