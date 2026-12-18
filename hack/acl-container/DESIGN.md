@@ -172,7 +172,7 @@ Every container runs
 4. on a host with Azure Arc, mounts two paths read-only at their original locations:
    - `/opt/azcmagent/bin/himds`: without the host's identity endpoint environment
      variables, MSAL checks for this file to select Arc instead of Azure VM IMDS.
-     The service itself runs on the host and is reachable over `--net-host`.
+     MSAL reaches the host service at `127.0.0.1:40342` over `--net-host`.
    - `/var/opt/azcmagent/tokens`: the challenge files Arc's identity endpoint
      asks its clients to read
 5. logs the agent's version, the host, its SELinux context, and its PID
