@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -40,6 +41,9 @@ func (l *lab) selected(target string) selection {
 }
 
 func (l *lab) resolveSource(sel selection) error {
+	if l.source != "" && l.resolved == sel {
+		return nil
+	}
 	if sel.Binary != "" && l.Mode != "native" {
 		return errors.New("--binary requires a native environment")
 	}
@@ -79,14 +83,13 @@ func (l *lab) resolveSource(sel selection) error {
 		}
 	}
 	l.source = source
+	l.resolved = sel
 	return nil
 }
 
 func (l *lab) prepare(sel selection, a *artifact) error {
-	if l.source == "" || sel != l.Agent {
-		if err := l.resolveSource(sel); err != nil {
-			return err
-		}
+	if err := l.resolveSource(sel); err != nil {
+		return err
 	}
 	source := l.source
 	if l.Mode == "native" {
@@ -195,8 +198,19 @@ func (l *lab) serveImage(t string, a artifact) (func(), error) {
 		return nil, fmt.Errorf("import guest registry: %w", err)
 	}
 	unit := "flexacllab-registry"
-	stop := func() { _, _ = l.remote(t, "sudo -n systemctl stop "+unit) }
-	stop()
+	stop := func() {
+		cleanup := *l
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(l.ctx), 30*time.Second)
+		defer cancel()
+		cleanup.ctx = ctx
+		_, _ = cleanup.remote(t, "sudo -n systemctl stop "+unit)
+	}
+	// A power loss can leave a container record even with ctr run --rm.
+	if _, err = l.remote(t, `sudo -n systemctl stop flexacllab-registry 2>/dev/null || true
+sudo -n ctr -n flexacllab task delete --force registry 2>/dev/null || true
+sudo -n ctr -n flexacllab container delete registry 2>/dev/null || true`); err != nil {
+		return nil, err
+	}
 	cmd := "sudo -n systemd-run --collect --unit=" + unit + " --property=RuntimeMaxSec=30min /usr/bin/ctr -n flexacllab run --rm --net-host" +
 		" --env REGISTRY_HTTP_ADDR=127.0.0.1:5099 --mount type=bind,src=/var/lib/flexacllab-registry,dst=/var/lib/registry,options=rbind:rw " + image + " registry /bin/registry serve /etc/docker/registry/config.yml"
 	if _, err = l.remote(t, cmd); err != nil {

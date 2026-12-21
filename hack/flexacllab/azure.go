@@ -198,7 +198,8 @@ func (l *lab) aksUp() error {
 	if err = os.Chmod(l.kubeconfig(), 0600); err != nil {
 		return err
 	}
-	if _, err = l.kubectl("get", "crd", "sites.unbounded-cloud.io"); err != nil {
+	// The installer creates CRDs before deploying the controllers.
+	if _, err = l.kubectl("-n", "unbounded-system", "get", "deployment/unbounded-operator", "deployment/unbounded-net-controller", "crd/sites.unbounded-cloud.io"); err != nil {
 		archive := l.file("unbounded.tgz")
 		if err = l.download("https://github.com/Azure/unbounded/releases/download/v0.21.0/kubectl-unbounded-linux-amd64.tar.gz", archive, "468880f51a01880f6220b3b6f846d27d01a544b47c6a375dada3ca9c350d5db9"); err != nil {
 			return err

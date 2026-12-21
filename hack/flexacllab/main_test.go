@@ -484,6 +484,7 @@ func TestRepeatedUpgrade(t *testing.T) {
 	t.Parallel()
 	l := newTestLab(t)
 	l.Agent = selection{Version: "v0.5.0"}
+	l.resolved = l.Agent
 	l.source = l.file("checkout")
 	digest := "sha256:" + strings.Repeat("c", 64)
 	ref := "ghcr.io/azure/aks-flex-node-agent:" + l.Agent.Version + "@" + digest
@@ -512,6 +513,66 @@ func TestRepeatedUpgrade(t *testing.T) {
 		if l.Expected["local"] != digest {
 			t.Fatal("wrong saved manifest")
 		}
+	}
+}
+
+func TestHybridSourceSelection(t *testing.T) {
+	t.Parallel()
+	l := newTestLab(t)
+	l.Environment = "hybrid"
+	l.Agent = selection{Source: t.TempDir()}
+	l.Upgraded = map[string]selection{"azure": {Source: t.TempDir()}}
+	for _, sel := range []selection{l.Agent, l.Upgraded["azure"]} {
+		if err := os.Mkdir(filepath.Join(sel.Source, "scripts"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"go.mod", "scripts/bootstrap.sh", "scripts/aks-flex-node-agent-container.bu"} {
+			if err := os.WriteFile(filepath.Join(sel.Source, name), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, target := range []string{"local", "azure", "local"} {
+		if err := l.resolveSource(l.selected(target)); err != nil {
+			t.Fatal(err)
+		}
+		if l.source != l.selected(target).Source {
+			t.Fatal("installer checkout belongs to another worker")
+		}
+	}
+}
+
+func TestHybridCleanupAfterLocalFailure(t *testing.T) {
+	t.Parallel()
+	l := newTestLab(t)
+	l.Environment = "hybrid"
+	l.Subscription = zeroID
+	if err := l.save(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(l.file("qemu.pid"), []byte("bad"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	deleted := false
+	l.execute = func(c *exec.Cmd) ([]byte, error) {
+		switch strings.Join(c.Args[:3], " ") {
+		case "az group exists":
+			return []byte("true"), nil
+		case "az group show":
+			return []byte(l.Owner), nil
+		case "az group delete":
+			deleted = true
+			return nil, nil
+		default:
+			t.Fatalf("unexpected cleanup: %s", commandName(c.Args))
+			return nil, nil
+		}
+	}
+	if err := l.down(); err == nil || !deleted {
+		t.Fatalf("expected local error and group deletion: %v, deleted=%v", err, deleted)
+	}
+	if _, err := os.Stat(l.path("state.json")); err != nil {
+		t.Fatal("lost retry state")
 	}
 }
 

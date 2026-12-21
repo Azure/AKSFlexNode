@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -174,16 +175,20 @@ func (l *lab) startVM() error {
 			return err
 		}
 	}
-	if l.Port == 0 {
-		listener, err := net.Listen("tcp4", "127.0.0.1:0")
-		if err != nil {
-			return err
-		}
-		addr, ok := listener.Addr().(*net.TCPAddr)
-		_ = listener.Close()
-		if !ok {
-			return errors.New("cannot allocate local SSH port")
-		}
+	// The old forwarding port may now belong to another process.
+	listener, err := net.Listen("tcp4", "127.0.0.1:"+strconv.Itoa(l.Port))
+	if errors.Is(err, syscall.EADDRINUSE) {
+		listener, err = net.Listen("tcp4", "127.0.0.1:0")
+	}
+	if err != nil {
+		return fmt.Errorf("allocate local SSH port: %w", err)
+	}
+	addr, ok := listener.Addr().(*net.TCPAddr)
+	_ = listener.Close()
+	if !ok {
+		return errors.New("cannot allocate local SSH port")
+	}
+	if l.Port != addr.Port {
 		l.Port = addr.Port
 		if err = l.save(); err != nil {
 			return err

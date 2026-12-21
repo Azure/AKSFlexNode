@@ -109,6 +109,12 @@ kubeadmConfigPatches:
 		}
 	}
 	info, err := os.Lstat(l.kubeconfig())
+	if exists && errors.Is(err, os.ErrNotExist) {
+		if err = l.kind("export", "kubeconfig", "--name", l.name(), "--kubeconfig", l.kubeconfig()); err != nil {
+			return fmt.Errorf("recover interrupted kind create (inspect control plane or run down): %w", err)
+		}
+		info, err = os.Lstat(l.kubeconfig())
+	}
 	if err != nil || !info.Mode().IsRegular() {
 		return errors.New("kind did not finish writing a kubeconfig; inspect the control plane or run down")
 	}

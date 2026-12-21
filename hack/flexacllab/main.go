@@ -39,9 +39,10 @@ type state struct {
 
 type lab struct {
 	state
-	ctx    context.Context
-	dir    string
-	source string
+	ctx      context.Context
+	dir      string
+	source   string
+	resolved selection
 	output
 	execute func(*exec.Cmd) ([]byte, error)
 }
@@ -479,6 +480,10 @@ func (l *lab) up() error {
 	artifacts := map[selection]artifact{}
 	for _, t := range l.targets() {
 		l.heading(l.node(t))
+		sel := l.selected(t)
+		if err := l.resolveSource(sel); err != nil {
+			return err
+		}
 		if err := l.step("Virtual machine", func() error {
 			if t == "azure" {
 				return l.azureVM()
@@ -500,7 +505,6 @@ func (l *lab) up() error {
 			return fmt.Errorf("check agent service on %s: %w", t, err)
 		}
 		if service != "active" && service != "activating" {
-			sel := l.selected(t)
 			a := artifacts[sel]
 			if a.id == "" {
 				if err = l.step("Prepare agent", func() error { return l.prepare(sel, &a) }); err != nil {
@@ -527,6 +531,26 @@ func (l *lab) down() error {
 			return err
 		}
 	}
+	// A local cleanup failure should not strand an owned, billable group.
+	// Keep state until both sides succeed so a failed down can be retried.
+	err := l.downLocal()
+	if l.Subscription != "" {
+		err = errors.Join(err, l.step("Remove Azure resource group", l.deleteGroup))
+	}
+	if err != nil {
+		return err
+	}
+	if err := os.RemoveAll(l.file("")); err != nil {
+		return err
+	}
+	if err := os.Remove(l.path("state.json")); err != nil {
+		return err
+	}
+	l.row("Environment", "Removed")
+	return nil
+}
+
+func (l *lab) downLocal() error {
 	if l.Environment != "azure" {
 		if err := l.stopVM(); err != nil {
 			return err
@@ -548,18 +572,6 @@ func (l *lab) down() error {
 			}
 		}
 	}
-	if l.Subscription != "" {
-		if err := l.step("Remove Azure resource group", l.deleteGroup); err != nil {
-			return err
-		}
-	}
-	if err := os.RemoveAll(l.file("")); err != nil {
-		return err
-	}
-	if err := os.Remove(l.path("state.json")); err != nil {
-		return err
-	}
-	l.row("Environment", "Removed")
 	return nil
 }
 
