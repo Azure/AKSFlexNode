@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -115,12 +116,16 @@ func (l *lab) prepare(sel selection, a *artifact) error {
 	if err := l.buildImage(source, "aks-flex-node-agent", tag); err != nil {
 		return err
 	}
+	return l.pushAgent(tag, "dev", a)
+}
+
+func (l *lab) pushAgent(tag, version string, a *artifact) error {
 	var err error
 	if a.registryPort, err = l.registry(); err != nil {
 		return err
 	}
-	digest := l.file("manifest.digest")
-	if _, err = l.cmd("podman", "push", "--tls-verify=false", "--digestfile", digest, tag, "127.0.0.1:"+a.registryPort+"/aks-flex-node-agent:dev"); err != nil {
+	digest := l.file(version + ".digest")
+	if _, err = l.cmd("podman", "push", "--tls-verify=false", "--digestfile", digest, tag, "127.0.0.1:"+a.registryPort+"/aks-flex-node-agent:"+version); err != nil {
 		return err
 	}
 	raw, err := os.ReadFile(filepath.Clean(digest))
@@ -445,28 +450,38 @@ func (l *lab) upgradeContainer(t string, a artifact) error {
 		return err
 	}
 	defer stopRegistry()
-	name := "flex-upgrade-" + randomID(6)
-	op := fmt.Sprintf(`{
-  "apiVersion": "unbounded-cloud.io/v1alpha3", "kind": "MachineOperation",
-  "metadata": {"name": %q},
-  "spec": {
-    "machineRef": %q, "operationKind": "AgentUpgrade", "ttlSecondsAfterFinished": 3600,
-    "parameters": {"downloadURL": %q, "sha256": %q}
-  }
-}`, name, l.node(t), "oci://"+a.repository, strings.TrimPrefix(a.id, "sha256:"))
-	if _, err = l.kubeInput(op, "create", "-f", "-"); err != nil {
+	return l.operation(t, "AgentUpgrade", a.parameters(), "Complete", "")
+}
+
+func (a artifact) parameters() map[string]string {
+	return map[string]string{"downloadURL": "oci://" + a.repository, "sha256": strings.TrimPrefix(a.id, "sha256:")}
+}
+
+func (l *lab) operation(t, kind string, params map[string]string, wantPhase, wantReason string) error {
+	name := "flex-" + strings.ToLower(kind) + "-" + randomID(6)
+	spec := map[string]any{"machineRef": l.node(t), "operationKind": kind, "ttlSecondsAfterFinished": 3600}
+	if params != nil {
+		spec["parameters"] = params
+	}
+	op, err := json.Marshal(map[string]any{"apiVersion": "unbounded-cloud.io/v1alpha3", "kind": "MachineOperation", "metadata": map[string]string{"name": name}, "spec": spec})
+	if err != nil {
 		return err
 	}
-	for deadline := time.Now().Add(15 * time.Minute); time.Now().Before(deadline); {
-		phase, err := l.kubectl("get", "machineoperation", name, "-o", "jsonpath={.status.phase}")
+	l.detail("request machineoperation/%s", name)
+	if _, err = l.kubeInput(string(op), "create", "-f", "-"); err != nil {
+		return err
+	}
+	for deadline := time.Now().Add(30 * time.Minute); time.Now().Before(deadline); {
+		status, err := l.kubectl("get", "machineoperation", name, "-o", `jsonpath={.status.phase}|{.status.conditions[?(@.type=="Completed")].reason}`)
 		if err != nil {
 			return err
 		}
-		switch phase {
-		case "Complete":
+		phase, reason, _ := strings.Cut(status, "|")
+		if phase == "Complete" || phase == "Failed" {
+			if phase != wantPhase || (wantReason != "" && reason != wantReason) {
+				return fmt.Errorf("unexpected %s result %s (%s); inspect machineoperation/%s", kind, phase, reason, name)
+			}
 			return nil
-		case "Failed":
-			return fmt.Errorf("AgentUpgrade failed; inspect machineoperation/%s", name)
 		}
 		select {
 		case <-l.ctx.Done():

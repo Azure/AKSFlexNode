@@ -1,5 +1,5 @@
 # Checks the agent's image for Azure Container Linux and the tools around it: ShellCheck on the
-# image's scripts, a compile check of the harness's Python, the install's Butane config rendered
+# image's scripts, the Go lab build and tests, the install's Butane config rendered
 # with Butane --strict, as an operator renders it, and the image built for its platforms, as a
 # release builds it, without pushing it.
 name: ACL Container Checks
@@ -15,8 +15,8 @@ on:
       - scripts/agent-image/**
       - scripts/aks-flex-node-agent-container.bu
       - scripts/bootstrap.sh
-      - hack/acl-container/**
-      - hack/acl/ukiboot.py
+      - hack/flexacllab/**
+      - go.sum
       - .github/workflows/acl-container-checks.yml
       - .github/workflows/agent-image-build.yml
   push:
@@ -29,8 +29,8 @@ on:
       - scripts/agent-image/**
       - scripts/aks-flex-node-agent-container.bu
       - scripts/bootstrap.sh
-      - hack/acl-container/**
-      - hack/acl/ukiboot.py
+      - hack/flexacllab/**
+      - go.sum
       - .github/workflows/acl-container-checks.yml
       - .github/workflows/agent-image-build.yml
   workflow_dispatch:
@@ -40,7 +40,7 @@ permissions:
 
 env:
   SHELLCHECK_IMAGE: docker.io/koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d
-  # The version harness.py renders with, as BUTANE_IMAGE.
+  # Match the Butane version used by flexacllab.
   BUTANE_IMAGE: quay.io/coreos/butane:v0.29.0@sha256:13fec166cb47a8e053dcc23256c0ca41aaa1c61cab39793832aaf8894ca78c8f
 
 jobs:
@@ -58,8 +58,14 @@ jobs:
           docker run --rm -v "$PWD:/mnt:ro" -w /mnt "$SHELLCHECK_IMAGE" \
             scripts/agent-image/*
 
-      - name: Compile Python
-        run: python3 -m py_compile hack/acl-container/*.py hack/acl/ukiboot.py
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Build and test flexacllab
+        run: |
+          make flexacllab
+          go test -race ./hack/flexacllab
 
       - name: Render the Butane config
         run: |

@@ -1,0 +1,235 @@
+package main
+
+import (
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+)
+
+var lifecycleGroups = []string{"container", "cluster", "repave", "nodereboot", "machines", "upgrade", "agentreset", "reset", "deletion"}
+
+func selectGroups(requested []string) ([]string, error) {
+	for _, name := range requested {
+		if !slices.Contains(lifecycleGroups, name) {
+			return nil, fmt.Errorf("unknown lifecycle group %q; choose from %s", name, strings.Join(lifecycleGroups, ", "))
+		}
+	}
+	var groups []string
+	for _, name := range lifecycleGroups {
+		if len(requested) == 0 || slices.Contains(requested, name) {
+			groups = append(groups, name)
+		}
+	}
+	return groups, nil
+}
+
+// These tests change controller goals, remove Nodes and reset the worker.
+// Check both the VM and the cluster behind the kubeconfig before any mutation.
+func (l *lab) lifecycleLab() error {
+	if l.Environment != "local" || l.Mode != "container" {
+		return errors.New("lifecycle requires a disposable local container lab")
+	}
+	if ok, err := l.kindExists(); err != nil || !ok {
+		return errors.New("cannot verify the lab's kind control plane")
+	}
+	if pid, err := l.vmPID(); err != nil || pid == 0 {
+		return errors.New("cannot verify the running lab VM")
+	}
+	host, err := l.remote("local", "sudo -n cat /sys/class/dmi/id/product_uuid")
+	if err != nil || !strings.EqualFold(host, l.vmUUID()) {
+		return errors.New("SSH guest does not match the lab VM")
+	}
+	ca, err := l.sudo("podman", "exec", l.KindID, "cat", "/etc/kubernetes/pki/ca.crt")
+	if err != nil {
+		return err
+	}
+	encoded, err := l.kubectl("config", "view", "--raw", "--minify", "-o", "jsonpath={.clusters[0].cluster.certificate-authority-data}")
+	if err != nil {
+		return err
+	}
+	cert, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil || ca == "" || strings.TrimSpace(string(cert)) != ca {
+		return errors.New("kubeconfig does not match the lab's kind CA")
+	}
+	return l.ready("local")
+}
+
+func (l *lab) lifecycle(requested []string) error {
+	groups, err := selectGroups(requested)
+	if err != nil {
+		return err
+	}
+	if err = l.lifecycleLab(); err != nil {
+		return err
+	}
+	if slices.Contains(groups, "upgrade") || slices.Contains(groups, "reset") {
+		ref, err := l.localImage()
+		if err != nil {
+			return err
+		}
+		if !strings.HasPrefix(ref, "127.0.0.1:5099/aks-flex-node-agent@") {
+			return errors.New("upgrade and offline reset require a local source or Git build")
+		}
+	}
+	l.heading("Container lifecycle · " + l.node("local"))
+	for _, group := range groups {
+		err := l.step(group, func() error {
+			switch group {
+			case "container":
+				return l.checkContainer()
+			case "cluster":
+				return l.checkCluster()
+			case "repave":
+				return l.repave()
+			case "nodereboot":
+				return l.nodeReboot()
+			case "machines":
+				return l.machines()
+			case "upgrade":
+				return l.checkUpgrade()
+			default:
+				return l.resetAndRejoin(group)
+			}
+		})
+		if err != nil {
+			return fmt.Errorf("%w; run flexacllab logs local or inspect the retained VM", err)
+		}
+	}
+	return nil
+}
+
+func (l *lab) onHost(script string) error {
+	_, err := l.input("set -eu\n"+script+"\n", append(l.sshArgs("local"), "sudo -n bash -s")...)
+	return err
+}
+
+func (l *lab) inAgent(command string) (string, error) {
+	return l.remote("local", "sudo -n ctr -n aks-flex task exec --exec-id lab-"+randomID(6)+" aks-flex-node /bin/bash -ec "+quote(command))
+}
+
+func (l *lab) localImage() (string, error) {
+	return l.inAgent(`printf %s "$AKS_FLEX_NODE_IMAGE"`)
+}
+
+func (l *lab) slot() (string, error) {
+	slot, err := l.remote("local", `sudo -n jq -er .activeMachine /etc/aks-flex-node/daemon-state.json`)
+	if err != nil {
+		return "", err
+	}
+	if slot != "kube1" && slot != "kube2" {
+		return "", errors.New("expected an active kube1 or kube2 worker")
+	}
+	return slot, nil
+}
+
+func (l *lab) leader(slot string) (string, error) {
+	pid, err := l.remote("local", "machinectl show "+slot+" -p Leader --value")
+	if err != nil {
+		return "", err
+	}
+	if pid == "" || pid == "0" {
+		return "", fmt.Errorf("no leader for %s", slot)
+	}
+	return pid, nil
+}
+
+func (l *lab) checkCluster() error {
+	slot, err := l.slot()
+	if err != nil {
+		return err
+	}
+	if err = l.onHost(`test ! -e /etc/aks-flex-node/bootstrap.env
+test ! -e /etc/aks-flex-node/base-config.json
+test "$(machinectl show ` + slot + ` -p State --value)" = running`); err != nil {
+		return fmt.Errorf("check active worker and bootstrap input cleanup: %w", err)
+	}
+	return l.smoke("local")
+}
+
+func (l *lab) uid() (string, error) {
+	return l.kubectl("get", "node", l.node("local"), "-o", "jsonpath={.metadata.uid}")
+}
+
+func (l *lab) repave() error {
+	old, err := l.slot()
+	if err != nil {
+		return err
+	}
+	uid, err := l.uid()
+	if err != nil {
+		return err
+	}
+	version, err := l.kubectl("get", "node", l.node("local"), "-o", "jsonpath={.status.nodeInfo.kubeletVersion}")
+	if err != nil || version == "" {
+		return errors.New("missing kubelet version")
+	}
+	version, _, _ = strings.Cut(strings.TrimPrefix(version, "v"), "+")
+	settings := "repave-" + randomID(6)
+	if err = l.setMachine(version, settings); err != nil {
+		return err
+	}
+	if _, err = l.kubectl("delete", "node", l.node("local"), "--timeout=90s"); err != nil {
+		return err
+	}
+	if err = l.wait(20*time.Minute, func() error {
+		current, err := l.slot()
+		if err != nil {
+			return err
+		}
+		if current == old {
+			return errors.New("waiting for alternate worker slot")
+		}
+		return l.onHost(`test "$(jq -r .appliedSettingsVersion /etc/aks-flex-node/daemon-state.json)" = ` + quote(settings) + `
+test ! -e /run/bpffs/` + old + `
+test ! -e /var/lib/machines/` + old)
+	}); err != nil {
+		return err
+	}
+	if err = l.checkCluster(); err != nil {
+		return err
+	}
+	current, err := l.uid()
+	if err != nil || current == "" || current == uid {
+		return errors.New("repave did not replace the Node")
+	}
+	return nil
+}
+
+func (l *lab) hookRuns(slot, phase string) (string, error) {
+	return l.remote("local", `sudo -n journalctl -b -o json --no-pager _PID=1 UNIT=aks-flex-node-nspawn-`+phase+`@`+slot+`.service JOB_TYPE=start | jq -r 'select(.JOB_RESULT) | .JOB_RESULT'`)
+}
+
+func (l *lab) nodeReboot() error {
+	slot, err := l.slot()
+	if err != nil {
+		return err
+	}
+	leader, err := l.leader(slot)
+	if err != nil {
+		return err
+	}
+	runs := map[string]string{}
+	for _, phase := range []string{"pre-start", "post-start"} {
+		runs[phase], err = l.hookRuns(slot, phase)
+		if err != nil {
+			return err
+		}
+	}
+	if err = l.operation("local", "NodeReboot", nil, "Complete", ""); err != nil {
+		return err
+	}
+	current, err := l.leader(slot)
+	if err != nil || current == leader {
+		return fmt.Errorf("NodeReboot did not restart %s", slot)
+	}
+	for phase, before := range runs {
+		after, err := l.hookRuns(slot, phase)
+		if err != nil || len(after) <= len(before) || !strings.HasSuffix(after, "done") {
+			return fmt.Errorf("no successful %s job for %s after reboot", phase, slot)
+		}
+	}
+	return l.ready("local")
+}
