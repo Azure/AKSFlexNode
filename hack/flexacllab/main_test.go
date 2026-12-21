@@ -497,6 +497,8 @@ func TestRepeatedUpgrade(t *testing.T) {
 			return nil, nil
 		case strings.Contains(args, "get csr"):
 			return []byte(`{"items":[]}`), nil
+		case strings.Contains(args, "/proxy/healthz"):
+			return []byte("ok"), nil
 		case strings.Contains(args, "get cm/aks-flex-machines"):
 			return fmt.Appendf(nil, `{"name":%q,"properties":{"eTag":"1"}}`, l.node("local")), nil
 		case strings.Contains(args, "appliedSettingsVersion"):

@@ -43,7 +43,9 @@ and [native](../acl/README.md) harnesses for the full lifecycle suites.
   and `.2`. The lab permits forwarding within this bridge only. QEMU user
   networking carries SSH and Internet traffic. For `kubectl logs`, the lab
   checks the local worker's signed serving CSR against its node identity,
-  DNS name, bridge IP and usages before approving it in kind.
+  DNS name, bridge IP and usages before approving it in kind. The lab waits
+  for a successful kubelet health check through the API server before reporting
+  the worker ready.
 * Supplying `--image` to local mode skips Azure entirely. Omitting it on `up`
   uses Azure CLI to export a shared gallery disk in a new, billable resource
   group and caches the converted qcow2 under `images/`. Local mode deletes
@@ -126,15 +128,18 @@ Choose one of `--source DIR`, `--ref BRANCH|TAG|FULL_SHA`, `--version TAG`
 (requires GitHub CLI), or `--binary FILE` (native only). A container release
 must publish a pinned image in its release notes. Source images are pushed to a
 loopback-only registry. Its layers are copied over SSH to a temporary guest
-registry on `127.0.0.1:5099` during bootstrap or upgrade. This also works on
-ACL builds with SSH forwarding disabled.
+registry on `127.0.0.1:5099` during bootstrap or upgrade. Before copying, the
+lab prunes untagged registry history. It clears the temporary guest registry
+after use. This also works on ACL builds with SSH forwarding disabled.
 Container upgrades use an `AgentUpgrade` MachineOperation and the manifest
 digest. Native upgrades use the candidate binary's preflight and activation.
 An identical running artifact skips activation.
 
 ## State and troubleshooting
 
-Use the same `--state-dir` on each invocation. The default `.flexacllab/`
+Use the same `--state-dir` on each invocation. Keep it outside `cmd/`, `pkg/`
+and `scripts/` in the selected agent source: these directories are included
+in image builds. The default `.flexacllab/`
 is private. `state.json` records identity and configuration; the owner-specific
 subdirectory contains the lab kubeconfig, SSH key and disposable files. Keep
 the directory in place. Repeating `up` reuses the saved environment. Use a

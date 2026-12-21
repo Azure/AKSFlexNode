@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
@@ -156,6 +157,36 @@ func (l *lab) firewall(action string) error {
 	return err
 }
 
+// An interrupted up can leave the peer on the host. Move it only if it is
+// still paired with our owned veth, never just because its name matches.
+func (l *lab) attachPeer(pid, peer string) error {
+	data, err := l.sudo("ip", "-j", "-d", "link", "show", "dev", l.veth())
+	if err != nil {
+		return err
+	}
+	host := gjson.Get(data, "0")
+	if host.Get("linkinfo.info_kind").String() != "veth" || host.Get("ifalias").String() != l.Owner {
+		return errors.New("expected a lab-owned veth")
+	}
+	if !host.Get("link_netnsid").Exists() {
+		if host.Get("link").String() != peer {
+			return fmt.Errorf("interface %s has an unexpected peer", l.veth())
+		}
+		if _, err = l.sudo("ip", "link", "set", peer, "netns", pid); err != nil {
+			return err
+		}
+	}
+	data, err = l.sudo("nsenter", "-t", pid, "-n", "ip", "-j", "-d", "link", "show", "dev", peer)
+	if err != nil {
+		return fmt.Errorf("locate kind veth peer: %w", err)
+	}
+	guest := gjson.Get(data, "0")
+	if guest.Get("linkinfo.info_kind").String() != "veth" || guest.Get("link_index").Int() == 0 || guest.Get("link_index").Int() != host.Get("ifindex").Int() {
+		return fmt.Errorf("interface %s is not the peer of %s", peer, l.veth())
+	}
+	return nil
+}
+
 // Only the kubelet and kind need this link. Internet traffic uses QEMU's
 // user NIC, so there is no host NAT, DNS server, or forwarding sysctl.
 func (l *lab) linkKind() error {
@@ -166,38 +197,38 @@ func (l *lab) linkKind() error {
 	if n, err := strconv.Atoi(pid); err != nil || n <= 1 {
 		return errors.New("kind control plane stopped; start the saved Podman container")
 	}
+	peer := "p" + l.Owner[:12]
 	for _, link := range []struct{ name, create string }{
 		{l.bridge(), "link add " + l.bridge() + " type bridge"},
 		{l.tap(), "tuntap add dev " + l.tap() + " mode tap user " + strconv.Itoa(os.Getuid())},
-		{l.veth(), "link add " + l.veth() + " type veth peer name p" + l.Owner[:12]},
+		{l.veth(), "link add " + l.veth() + " type veth peer name " + peer},
 	} {
 		found, err := l.checkLink(link.name)
 		if err != nil {
 			return err
 		}
-		if found {
-			continue
+		var cmds []string
+		if !found {
+			cmds = append(cmds, link.create, "link set "+link.name+" alias "+l.Owner)
 		}
-		cmds := []string{link.create, "link set " + link.name + " alias " + l.Owner}
 		if link.name != l.bridge() {
 			cmds = append(cmds, "link set "+link.name+" master "+l.bridge())
 		}
 		cmds = append(cmds, "link set "+link.name+" up")
-		if link.name == l.veth() {
-			cmds = append(cmds, "link set p"+l.Owner[:12]+" netns "+pid)
-		}
 		for _, cmd := range cmds {
 			if _, err = l.sudo(strings.Fields("ip " + cmd)...); err != nil {
 				return err
 			}
 		}
 	}
+	if err = l.attachPeer(pid, peer); err != nil {
+		return err
+	}
 	if l.firewall("-C") != nil {
 		if err = l.firewall("-I"); err != nil {
 			return err
 		}
 	}
-	peer := "p" + l.Owner[:12]
 	for _, cmd := range []string{"addr replace " + apiIP + "/24 dev " + peer, "link set " + peer + " up"} {
 		if _, err = l.sudo(strings.Fields("nsenter -t " + pid + " -n ip " + cmd)...); err != nil {
 			return err
@@ -319,8 +350,29 @@ func (l *lab) controller() error {
 
 func (l *lab) apply(doc string) (string, error) { return l.kubeInput(doc, "apply", "-f", "-") }
 
-// kind doesn't approve kubelet serving CSRs. A Ready worker can still fail
-// kubectl logs with a TLS error until its serving certificate is issued.
+// A worker can be Ready before its serving CSR exists. Check the actual TLS
+// path used by kubectl logs, including when a previous certificate is valid.
+func (l *lab) waitKubeletServing() error {
+	probe := *l
+	ctx, cancel := context.WithTimeout(l.ctx, 2*time.Minute)
+	defer cancel()
+	probe.ctx = ctx
+	for {
+		if err := probe.approveServingCertificate(); err != nil {
+			return err
+		}
+		out, err := probe.kubectl("get", "--raw", "/api/v1/nodes/"+l.node("local")+"/proxy/healthz", "--request-timeout=5s")
+		if err == nil && out == "ok" {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for kubelet serving TLS on %s: %w", l.node("local"), ctx.Err())
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
 func (l *lab) approveServingCertificate() error {
 	name := l.node("local")
 	raw, err := l.kubectl("get", "csr", "--field-selector=spec.signerName="+certificates.KubeletServingSignerName, "-ojson")

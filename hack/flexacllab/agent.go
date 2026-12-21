@@ -82,6 +82,9 @@ func (l *lab) resolveSource(sel selection) error {
 			return fmt.Errorf("run from the AKSFlexNode root or select a compatible --source: %w", err)
 		}
 	}
+	if err := l.checkBuildPaths(source); err != nil {
+		return err
+	}
 	l.source = source
 	l.resolved = sel
 	return nil
@@ -132,11 +135,42 @@ func (l *lab) prepare(sel selection, a *artifact) error {
 	return nil
 }
 
-// The production controller Dockerfile copies its entire context. Restrict
-// both builds to their inputs, even for a custom state directory in the tree.
+var buildDirs = []string{"cmd", "pkg", "scripts"}
+
+// The controller copies the entire build context. Check the real paths before
+// creating keys or invoking Podman: a negated ignore rule includes descendants.
+func (l *lab) checkBuildPaths(source string) error {
+	stateDir, err := filepath.EvalSymlinks(l.dir)
+	if err != nil {
+		return fmt.Errorf("resolve state directory: %w", err)
+	}
+	root, err := filepath.Abs(source)
+	if err != nil {
+		return err
+	}
+	for _, dir := range buildDirs {
+		input, err := filepath.EvalSymlinks(filepath.Join(root, dir))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("resolve build input %s: %w", dir, err)
+		}
+		rel, err := filepath.Rel(input, stateDir)
+		if err != nil {
+			return err
+		}
+		if filepath.IsLocal(rel) {
+			return fmt.Errorf("choose a --state-dir outside the selected source's %s directory; it is included in the image build", dir)
+		}
+	}
+	return nil
+}
+
 func (l *lab) buildImage(source, component, tag string) error {
 	ignore := l.file("build.ignore")
-	if err := os.WriteFile(ignore, []byte("*\n!go.mod\n!go.sum\n!cmd\n!pkg\n!scripts\n"), 0600); err != nil {
+	rules := "*\n!go.mod\n!go.sum\n!" + strings.Join(buildDirs, "\n!") + "\n"
+	if err := os.WriteFile(ignore, []byte(rules), 0600); err != nil {
 		return err
 	}
 	commit, err := l.cmd("git", "-C", source, "rev-parse", "--short", "HEAD")
@@ -177,9 +211,21 @@ func (l *lab) registry() (string, error) {
 	return port, nil
 }
 
+// Collect offline so the registry cannot accept writes during the sweep.
+// Keep the current version of each lab tag, including rollback fixtures.
+func (l *lab) compactRegistry(id string) error {
+	if _, err := l.cmd("podman", "stop", id); err != nil {
+		return err
+	}
+	_, err := l.cmd("podman", "run", "--rm", "--volumes-from", id, "--entrypoint", "/bin/registry",
+		"docker.io/library/registry:2", "garbage-collect", "--delete-untagged", "/etc/docker/registry/config.yml")
+	_, restartErr := l.cmd("podman", "start", id)
+	return errors.Join(err, restartErr)
+}
+
 // New ACL builds disable SSH forwarding. Transport the registry's content
 // over stdin and serve it only on the worker's loopback during the pull.
-func (l *lab) serveImage(t string, a artifact) (func(), error) {
+func (l *lab) serveImage(t string, a artifact) (stop func(), result error) {
 	if a.registryPort == "" {
 		return func() {}, nil
 	}
@@ -190,6 +236,32 @@ func (l *lab) serveImage(t string, a artifact) (func(), error) {
 	if id == "" {
 		return nil, errors.New("lab registry disappeared")
 	}
+	if err = l.compactRegistry(id); err != nil {
+		return nil, fmt.Errorf("prune untagged lab images: %w", err)
+	}
+	// A failed transfer or power loss may leave a partial tree or a stale
+	// container. Stop it before touching the data, including on the next run.
+	const clear = `sudo -n systemctl stop flexacllab-registry 2>/dev/null || true
+sudo -n ctr -n flexacllab task delete --force registry 2>/dev/null || true
+sudo -n ctr -n flexacllab container delete registry 2>/dev/null || true
+sudo -n rm -rf -- /var/lib/flexacllab-registry`
+	if _, err = l.remote(t, clear); err != nil {
+		return nil, fmt.Errorf("clear guest registry: %w", err)
+	}
+	cleanupRegistry := func() {
+		cleanup := *l
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(l.ctx), 30*time.Second)
+		defer cancel()
+		cleanup.ctx = ctx
+		if _, err := cleanup.remote(t, clear); err != nil {
+			l.detail("guest registry cleanup failed on %s; retrying before next transfer", t)
+		}
+	}
+	defer func() {
+		if result != nil {
+			cleanupRegistry()
+		}
+	}()
 	if err = l.stream(t, `sudo -n mkdir -p /var/lib/flexacllab-registry && sudo -n tar -xf - -C /var/lib/flexacllab-registry`, "podman", "cp", id+":/var/lib/registry/.", "-"); err != nil {
 		return nil, fmt.Errorf("copy image layers: %w", err)
 	}
@@ -197,30 +269,15 @@ func (l *lab) serveImage(t string, a artifact) (func(), error) {
 	if err = l.stream(t, "sudo -n ctr -n flexacllab images import -", "podman", "save", "--format", "docker-archive", image); err != nil {
 		return nil, fmt.Errorf("import guest registry: %w", err)
 	}
-	unit := "flexacllab-registry"
-	stop := func() {
-		cleanup := *l
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(l.ctx), 30*time.Second)
-		defer cancel()
-		cleanup.ctx = ctx
-		_, _ = cleanup.remote(t, "sudo -n systemctl stop "+unit)
-	}
-	// A power loss can leave a container record even with ctr run --rm.
-	if _, err = l.remote(t, `sudo -n systemctl stop flexacllab-registry 2>/dev/null || true
-sudo -n ctr -n flexacllab task delete --force registry 2>/dev/null || true
-sudo -n ctr -n flexacllab container delete registry 2>/dev/null || true`); err != nil {
-		return nil, err
-	}
-	cmd := "sudo -n systemd-run --collect --unit=" + unit + " --property=RuntimeMaxSec=30min /usr/bin/ctr -n flexacllab run --rm --net-host" +
+	cmd := "sudo -n systemd-run --collect --unit=flexacllab-registry --property=RuntimeMaxSec=30min /usr/bin/ctr -n flexacllab run --rm --net-host" +
 		" --env REGISTRY_HTTP_ADDR=127.0.0.1:5099 --mount type=bind,src=/var/lib/flexacllab-registry,dst=/var/lib/registry,options=rbind:rw " + image + " registry /bin/registry serve /etc/docker/registry/config.yml"
 	if _, err = l.remote(t, cmd); err != nil {
 		return nil, fmt.Errorf("start guest registry: %w", err)
 	}
 	if err = l.wait(time.Minute, func() error { _, err := l.remote(t, "curl -fsS --max-time 3 http://127.0.0.1:5099/v2/"); return err }); err != nil {
-		stop()
 		return nil, fmt.Errorf("check guest registry service: %w", err)
 	}
-	return stop, nil
+	return cleanupRegistry, nil
 }
 
 func (l *lab) put(t, path string, data io.Reader) error {
