@@ -113,7 +113,9 @@ func (l *lab) checkUpgrade(original, good artifact) error {
 	if err = l.waitNodeReady(); err != nil {
 		return err
 	}
-	if err = l.operation("local", "AgentUpgrade", broken.parameters(), "Failed", ""); err != nil {
+	// A pull or staging error leaves the good daemon untouched and does
+	// not exercise the recovery path.
+	if err = l.operation("local", "AgentUpgrade", broken.parameters(), "Failed", "DaemonFailed"); err != nil {
 		return err
 	}
 	if err = l.verifyCandidate(good, upgraded); err != nil {

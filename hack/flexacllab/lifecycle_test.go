@@ -51,15 +51,17 @@ func TestLifecycleTargets(t *testing.T) {
 func TestResetImageSelection(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name, digest    string
-		explicit, write bool
+		name, original, digest, previous, want string
 	}{
-		{"cached install", "original", false, false}, {"restore upgrade", "upgrade", false, true}, {"explicit rejoin", "candidate", true, true},
+		{"cached install", "A", "A", "", ""},
+		{"explicit rejoin", "A", "A", "example/agent@A", "AKS_FLEX_NODE_IMAGE=example/agent@A\n"},
+		{"temporary rejoin after upgrade", "B", "C", "example/agent@B", "AKS_FLEX_NODE_IMAGE=example/agent@C\nAKS_FLEX_NODE_LAST_GOOD_IMAGE=example/agent@B\n"},
+		{"offline restore after upgrade", "B", "B", "", "AKS_FLEX_NODE_IMAGE=example/agent@B\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			l := newTestLab(t)
-			l.Expected["local"] = "original"
+			l.Expected["local"] = tc.original
 			var selection string
 			l.execute = func(c *exec.Cmd) ([]byte, error) {
 				if strings.Contains(c.Args[len(c.Args)-1], imageSelection) {
@@ -67,21 +69,17 @@ func TestResetImageSelection(t *testing.T) {
 					selection = string(data)
 					return nil, err
 				}
-				return []byte("example/agent@original"), nil
+				return []byte("example/agent@A"), nil
 			}
-			joined, err := l.rejoinImage(artifact{repository: "example/agent", id: tc.digest}, tc.explicit)
+			joined, err := l.rejoinImage(artifact{repository: "example/agent", id: tc.digest}, tc.previous)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if joined.Expected["local"] != tc.digest || l.Expected["local"] != "original" {
+			if joined.Expected["local"] != tc.digest || l.Expected["local"] != tc.original {
 				t.Fatal("lost original or temporary image identity")
 			}
-			want := ""
-			if tc.write {
-				want = "AKS_FLEX_NODE_IMAGE=example/agent@" + tc.digest + "\n"
-			}
-			if selection != want {
-				t.Fatalf("selection=%q, want %q", selection, want)
+			if selection != tc.want {
+				t.Fatalf("selection=%q, want %q", selection, tc.want)
 			}
 		})
 	}
@@ -135,7 +133,9 @@ func TestLifecycleOperation(t *testing.T) {
 		{"AgentReset", "Complete", "", "Failed|ExecutionFailed", false},
 		{"AgentUpgrade", "Failed", "InvalidParameters", "Failed|ExecutionFailed", false},
 		{"AgentUpgrade", "Failed", "InvalidParameters", "Failed|InvalidParameters", true},
-		{"AgentUpgrade", "Failed", "", "Complete|Succeeded", false},
+		{"AgentUpgrade", "Failed", "DaemonFailed", "Failed|ExecutionFailed", false},
+		{"AgentUpgrade", "Failed", "DaemonFailed", "Failed|DaemonFailed", true},
+		{"AgentUpgrade", "Failed", "DaemonFailed", "Complete|Succeeded", false},
 	} {
 		t.Run(tc.kind+"/"+tc.result, func(t *testing.T) {
 			t.Parallel()

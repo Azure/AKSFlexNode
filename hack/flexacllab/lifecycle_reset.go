@@ -13,7 +13,7 @@ const (
 	imageSelection = "/etc/aks-flex-node/agent-image.env"
 )
 
-func (l *lab) resetAndRejoin(group string, image artifact) error {
+func (l *lab) resetAndRejoin(group string, image artifact, previous string) error {
 	uid, err := l.uid()
 	if err != nil {
 		return err
@@ -70,7 +70,7 @@ if curl -sS --max-time 3 http://127.0.0.1:5099/v2/ >/dev/null; then exit 1; else
 		}
 		defer stop()
 	}
-	joined, err := l.rejoinImage(image, group == "agentreset")
+	joined, err := l.rejoinImage(image, previous)
 	if err != nil {
 		return err
 	}
@@ -99,14 +99,20 @@ journalctl -b --since "@$since" --no-pager -u aks-flex-node-bootstrap.service -o
 
 // The alternative image is temporary. Preserve the original desired
 // artifact even when a later reset is interrupted.
-func (l *lab) rejoinImage(image artifact, explicit bool) (*lab, error) {
+func (l *lab) rejoinImage(image artifact, previous string) (*lab, error) {
 	ref := image.repository + "@" + image.id
 	installed, err := l.remote("local", `sudo -n sed -n 's/^AKS_FLEX_NODE_IMAGE=//p' /etc/sysconfig/aks-flex-node-container`)
 	if err != nil {
 		return nil, err
 	}
-	if explicit || installed != ref {
-		if err = l.put("local", imageSelection, strings.NewReader("AKS_FLEX_NODE_IMAGE="+ref+"\n")); err != nil {
+	if previous != "" || installed != ref {
+		selection := "AKS_FLEX_NODE_IMAGE=" + ref + "\n"
+		if previous != "" && previous != ref {
+			// ContainerConvergence prunes upgrade images other than the
+			// installed, running, selected and last-good images.
+			selection += "AKS_FLEX_NODE_LAST_GOOD_IMAGE=" + previous + "\n"
+		}
+		if err = l.put("local", imageSelection, strings.NewReader(selection)); err != nil {
 			return nil, err
 		}
 	}

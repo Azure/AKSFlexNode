@@ -107,13 +107,15 @@ func (l *lab) lifecycle(requested []string) error {
 					return err
 				}
 				return l.checkUpgrade(original, candidate)
-			default:
-				// Exercise an explicit alternative image when the next reset
-				// will restore the original installation from cache.
-				if group == "agentreset" && candidate.id != "" && slices.Contains(groups, "reset") {
-					return l.resetAndRejoin(group, candidate)
+			case "agentreset":
+				// Keep the pre-test image available for the next offline reset,
+				// even if the lab was upgraded after installation.
+				if candidate.id != "" && slices.Contains(groups, "reset") {
+					return l.resetAndRejoin(group, candidate, ref)
 				}
-				return l.resetAndRejoin(group, original)
+				return l.resetAndRejoin(group, original, ref)
+			default:
+				return l.resetAndRejoin(group, original, "")
 			}
 		})
 		if err != nil {

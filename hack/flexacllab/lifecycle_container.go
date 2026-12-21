@@ -68,7 +68,20 @@ func (l *lab) restartAgent() error {
 	if _, err := l.remote("local", "sudo -n systemctl restart aks-flex-node-agent"); err != nil {
 		return err
 	}
-	return l.wait(3*time.Minute, func() error { _, err := l.inAgent(`machinectl list --no-legend`); return err })
+	return l.waitAgentEntrypoint()
+}
+
+// ctr task exec bypasses the entrypoint and can run before its bind mounts.
+// A previous invocation's ready message must not satisfy this restart.
+func (l *lab) waitAgentEntrypoint() error {
+	return l.wait(3*time.Minute, func() error {
+		return l.onHost(`unit=aks-flex-node-agent.service
+id=$(systemctl show "$unit" -p InvocationID --value)
+test -n "$id"
+journalctl -b --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$id" | grep -Fq 'agent container ready;'
+systemctl is-active --quiet "$unit"
+test "$(systemctl show "$unit" -p InvocationID --value)" = "$id"`)
+	})
 }
 
 // Deliberate starts count against the production limit of 5 per 5 minutes.
@@ -216,10 +229,10 @@ machinectl shell ` + slot + ` /bin/sh -c 'echo shell-ok' </dev/null | grep -q sh
 	if err = l.checkForcedStop(); err != nil {
 		return fmt.Errorf("forced agent stop and scope cleanup: %w", err)
 	}
-	if err = l.wait(time.Minute, func() error {
-		_, err := l.inAgent(`test ! -e /opt/azcmagent/bin/himds && aks-flex-node version`)
-		return err
-	}); err != nil {
+	if err = l.waitAgentEntrypoint(); err != nil {
+		return fmt.Errorf("wait for agent after forced stop: %w", err)
+	}
+	if _, err = l.inAgent(`test ! -e /opt/azcmagent/bin/himds`); err != nil {
 		return errors.New("unexpected Arc marker after restart")
 	}
 	if current, err := l.leader(slot); err != nil || current != leader {
