@@ -62,6 +62,11 @@ make docs-freshness
 
 ### Testing
 
+For Azure Container Linux development, build [flexacllab](../hack/flexacllab/README.md)
+with `make flexacllab`. Use `test smoke` for a joined worker or
+[`test lifecycle`](../hack/flexacllab/README.md#lifecycle-tests) for destructive
+checks on a disposable local kind and QEMU lab.
+
 ```bash
 # Run all tests
 make test
