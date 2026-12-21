@@ -38,6 +38,13 @@ func (l *lab) lifecycleLab() error {
 	if pid, err := l.vmPID(); err != nil || pid == 0 {
 		return errors.New("cannot verify the running lab VM")
 	}
+	if err := l.verifyLocalTargets(); err != nil {
+		return err
+	}
+	return l.ready("local")
+}
+
+func (l *lab) verifyLocalTargets() error {
 	host, err := l.remote("local", "sudo -n cat /sys/class/dmi/id/product_uuid")
 	if err != nil || !strings.EqualFold(host, l.vmUUID()) {
 		return errors.New("SSH guest does not match the lab VM")
@@ -54,7 +61,7 @@ func (l *lab) lifecycleLab() error {
 	if err != nil || ca == "" || strings.TrimSpace(string(cert)) != ca {
 		return errors.New("kubeconfig does not match the lab's kind CA")
 	}
-	return l.ready("local")
+	return nil
 }
 
 func (l *lab) lifecycle(requested []string) error {
@@ -63,7 +70,7 @@ func (l *lab) lifecycle(requested []string) error {
 		return err
 	}
 	if err = l.lifecycleLab(); err != nil {
-		return err
+		return fmt.Errorf("lifecycle prerequisites: %w; after an interrupted upgrade, use upgrade local with the original source", err)
 	}
 	ref, err := l.localImage()
 	if err != nil {
@@ -110,7 +117,7 @@ func (l *lab) lifecycle(requested []string) error {
 			}
 		})
 		if err != nil {
-			return fmt.Errorf("%w; run flexacllab logs local or inspect the retained VM", err)
+			return fmt.Errorf("%w; inspect the retained VM with logs local; use upgrade local to restore the original image after an interrupted switch", err)
 		}
 	}
 	return nil
@@ -152,13 +159,18 @@ func (l *lab) leader(slot string) (string, error) {
 }
 
 func (l *lab) checkCluster() error {
-	slot, err := l.slot()
-	if err != nil {
-		return err
-	}
-	if err = l.onHost(`test ! -e /etc/aks-flex-node/bootstrap.env
+	// SSH can be available before nspawn starts, and the API can still report
+	// the previous boot's Ready condition. Check the guest before probing a pod.
+	err := l.wait(5*time.Minute, func() error {
+		return l.onHost(`systemctl is-active --quiet aks-flex-node-agent
+ctr -n aks-flex tasks ls | awk '$1=="aks-flex-node" && $3=="RUNNING" {found=1} END {exit !found}'
+slot=$(jq -er .activeMachine /etc/aks-flex-node/daemon-state.json)
+case "$slot" in kube1|kube2) ;; *) exit 1 ;; esac
+test ! -e /etc/aks-flex-node/bootstrap.env
 test ! -e /etc/aks-flex-node/base-config.json
-test "$(machinectl show ` + slot + ` -p State --value)" = running`); err != nil {
+test "$(machinectl show "$slot" -p State --value)" = running`)
+	})
+	if err != nil {
 		return fmt.Errorf("check active worker and bootstrap input cleanup: %w", err)
 	}
 	return l.smoke("local")

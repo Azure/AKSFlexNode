@@ -18,7 +18,6 @@ func (l *lab) resetAndRejoin(group string, image artifact) error {
 	if err != nil {
 		return err
 	}
-	ref := image.repository + "@" + image.id
 	switch group {
 	case "agentreset":
 		if err = l.operation("local", "AgentReset", nil, "Complete", ""); err != nil {
@@ -59,21 +58,21 @@ systemctl cat aks-flex-node-bootstrap.service aks-flex-node-reset.service >/dev/
 			return err
 		}
 	}
-	stop, err := l.serveImage("local", image)
-	if err != nil {
-		return err
-	}
-	defer stop()
-	// Preserve an upgraded selection as well as the original install. The
-	// registry only runs during a pull, so reset exercises cached-image fallback.
-	installed, err := l.remote("local", `sudo -n sed -n 's/^AKS_FLEX_NODE_IMAGE=//p' /etc/sysconfig/aks-flex-node-container`)
-	if err != nil {
-		return err
-	}
-	if group == "agentreset" || installed != ref {
-		if err = l.put("local", imageSelection, strings.NewReader("AKS_FLEX_NODE_IMAGE="+ref+"\n")); err != nil {
+	if group == "reset" {
+		if err = l.onHost(`systemctl stop flexacllab-registry 2>/dev/null || true
+if curl -sS --max-time 3 http://127.0.0.1:5099/v2/ >/dev/null; then exit 1; else test "$?" = 7; fi`); err != nil {
+			return fmt.Errorf("expected guest registry to be offline: %w", err)
+		}
+	} else {
+		stop, err := l.serveImage("local", image)
+		if err != nil {
 			return err
 		}
+		defer stop()
+	}
+	joined, err := l.rejoinImage(image, group == "agentreset")
+	if err != nil {
+		return err
 	}
 	if err = l.bootstrapLocal(""); err != nil {
 		return err
@@ -81,17 +80,14 @@ systemctl cat aks-flex-node-bootstrap.service aks-flex-node-reset.service >/dev/
 	if group == "reset" {
 		if err = l.onHost(`since=$(date +%s)
 systemctl start aks-flex-node-bootstrap.service
+systemctl is-enabled --quiet aks-flex-node-agent
 journalctl -b --since "@$since" --no-pager -u aks-flex-node-bootstrap.service -o cat | grep -Eiq 'connection refused|connection reset'`); err != nil {
 			return fmt.Errorf("expected bootstrap to fall back to its cached image with the guest registry offline: %w", err)
 		}
-	} else if err = l.onHost("systemctl start aks-flex-node-bootstrap.service"); err != nil {
+	} else if err = l.onHost("systemctl start aks-flex-node-bootstrap.service && systemctl is-enabled --quiet aks-flex-node-agent"); err != nil {
 		return fmt.Errorf("rejoin after %s: %w", group, err)
 	}
-	l.Expected["local"] = image.id
-	if err = l.save(); err != nil {
-		return err
-	}
-	if err = l.checkCluster(); err != nil {
+	if err = joined.checkCluster(); err != nil {
 		return err
 	}
 	current, err := l.uid()
@@ -99,6 +95,24 @@ journalctl -b --since "@$since" --no-pager -u aks-flex-node-bootstrap.service -o
 		return errors.New("reset did not replace the Node")
 	}
 	return nil
+}
+
+// The alternative image is temporary. Preserve the original desired
+// artifact even when a later reset is interrupted.
+func (l *lab) rejoinImage(image artifact, explicit bool) (*lab, error) {
+	ref := image.repository + "@" + image.id
+	installed, err := l.remote("local", `sudo -n sed -n 's/^AKS_FLEX_NODE_IMAGE=//p' /etc/sysconfig/aks-flex-node-container`)
+	if err != nil {
+		return nil, err
+	}
+	if explicit || installed != ref {
+		if err = l.put("local", imageSelection, strings.NewReader("AKS_FLEX_NODE_IMAGE="+ref+"\n")); err != nil {
+			return nil, err
+		}
+	}
+	joined := *l
+	joined.Expected = map[string]string{"local": image.id}
+	return &joined, nil
 }
 
 func (l *lab) bootstrapLocal(extra string) error {

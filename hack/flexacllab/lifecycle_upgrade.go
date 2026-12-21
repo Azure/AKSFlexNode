@@ -83,13 +83,8 @@ func (l *lab) checkUpgrade(original, good artifact) error {
 	if err != nil {
 		return err
 	}
-	// Four restarts (including recovery) must fit the agent unit's five starts
-	// in five minutes. Don't clear the production start limit.
-	if err = l.wait(6*time.Minute, func() error {
-		return l.onHost(`starts=$(journalctl -b -u aks-flex-node-agent.service --since=-5min --no-pager | grep -c 'Starting aks-flex-node-agent.service' || true)
-test "$starts" -le 1`)
-	}); err != nil {
-		return fmt.Errorf("agent start budget: %w", err)
+	if err = l.waitForStarts(4); err != nil {
+		return err
 	}
 	stop, err := l.serveImage("local", good)
 	if err != nil {
@@ -115,14 +110,23 @@ test "$starts" -le 1`)
 	if err = l.verifyCandidate(good, upgraded); err != nil {
 		return err
 	}
+	if err = l.waitNodeReady(); err != nil {
+		return err
+	}
 	if err = l.operation("local", "AgentUpgrade", broken.parameters(), "Failed", ""); err != nil {
 		return err
 	}
 	if err = l.verifyCandidate(good, upgraded); err != nil {
 		return fmt.Errorf("rollback: %w", err)
 	}
+	if err = l.waitNodeReady(); err != nil {
+		return err
+	}
 	if err = l.checkRejections(good); err != nil {
 		return err
+	}
+	if err = l.verifyCandidate(good, upgraded); err != nil {
+		return fmt.Errorf("rejected upgrade changed running agent: %w", err)
 	}
 	if err = l.operation("local", "AgentUpgrade", original.parameters(), "Complete", ""); err != nil {
 		return err
@@ -138,6 +142,11 @@ test "$starts" -le 1`)
 		return errors.New("expected only the last good candidate to be retained")
 	}
 	return l.ready("local")
+}
+
+func (l *lab) waitNodeReady() error {
+	_, err := l.kubectl("wait", "--for=condition=Ready", "node/"+l.node("local"), "--timeout=5m")
+	return err
 }
 
 func (l *lab) checkRejections(good artifact) error {

@@ -16,6 +16,7 @@ on:
       - scripts/aks-flex-node-agent-container.bu
       - scripts/bootstrap.sh
       - hack/flexacllab/**
+      - hack/acl/**
       - go.sum
       - .github/workflows/acl-container-checks.yml
       - .github/workflows/agent-image-build.yml
@@ -30,6 +31,7 @@ on:
       - scripts/aks-flex-node-agent-container.bu
       - scripts/bootstrap.sh
       - hack/flexacllab/**
+      - hack/acl/**
       - go.sum
       - .github/workflows/acl-container-checks.yml
       - .github/workflows/agent-image-build.yml
@@ -66,6 +68,9 @@ jobs:
         run: |
           make flexacllab
           go test -race ./hack/flexacllab
+
+      - name: Compile the native ACL harness
+        run: python3 -m py_compile hack/acl/*.py
 
       - name: Render the Butane config
         run: |

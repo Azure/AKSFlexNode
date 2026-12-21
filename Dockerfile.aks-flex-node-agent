@@ -31,7 +31,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     go mod download
 
 # Only what the agent is built from: the repository root can also hold .vm,
-# with the harness's VM disks.
+# with local development VM disks.
 COPY cmd ./cmd
 COPY pkg ./pkg
 RUN --mount=type=cache,target=/go/pkg/mod \

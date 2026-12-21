@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -9,6 +10,82 @@ import (
 	"strings"
 	"testing"
 )
+
+func TestLifecycleTargets(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name                string
+		wrongGuest, wrongCA bool
+	}{
+		{"same lab", false, false}, {"reassigned SSH port", true, false}, {"wrong kubeconfig", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			l := newTestLab(t)
+			l.execute = func(c *exec.Cmd) ([]byte, error) {
+				switch c.Args[0] {
+				case "ssh":
+					if tc.wrongGuest {
+						return []byte(zeroID), nil
+					}
+					return []byte(l.vmUUID()), nil
+				case "sudo":
+					return []byte("kind CA\n"), nil
+				case "kubectl":
+					ca := "kind CA\n"
+					if tc.wrongCA {
+						ca = "other CA"
+					}
+					return []byte(base64.StdEncoding.EncodeToString([]byte(ca))), nil
+				}
+				t.Fatal("unexpected command")
+				return nil, nil
+			}
+			if err := l.verifyLocalTargets(); (err != nil) != (tc.wrongGuest || tc.wrongCA) {
+				t.Fatalf("target validation: %v", err)
+			}
+		})
+	}
+}
+
+func TestResetImageSelection(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, digest    string
+		explicit, write bool
+	}{
+		{"cached install", "original", false, false}, {"restore upgrade", "upgrade", false, true}, {"explicit rejoin", "candidate", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			l := newTestLab(t)
+			l.Expected["local"] = "original"
+			var selection string
+			l.execute = func(c *exec.Cmd) ([]byte, error) {
+				if strings.Contains(c.Args[len(c.Args)-1], imageSelection) {
+					data, err := io.ReadAll(c.Stdin)
+					selection = string(data)
+					return nil, err
+				}
+				return []byte("example/agent@original"), nil
+			}
+			joined, err := l.rejoinImage(artifact{repository: "example/agent", id: tc.digest}, tc.explicit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if joined.Expected["local"] != tc.digest || l.Expected["local"] != "original" {
+				t.Fatal("lost original or temporary image identity")
+			}
+			want := ""
+			if tc.write {
+				want = "AKS_FLEX_NODE_IMAGE=example/agent@" + tc.digest + "\n"
+			}
+			if selection != want {
+				t.Fatalf("selection=%q, want %q", selection, want)
+			}
+		})
+	}
+}
 
 func TestLifecycleGroups(t *testing.T) {
 	t.Parallel()

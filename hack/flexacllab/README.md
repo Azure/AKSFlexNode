@@ -46,7 +46,9 @@ flexacllab down
 With no group names, run all groups. Selected groups run once in the order
 below. The first failure stops the suite and preserves the environment. Use
 `status`, `logs local`, `inspect local` and `ssh local` to diagnose it. Run
-`up` again after correcting a failed join, or `down` to start over.
+`up` again after correcting a failed join, or `down` to start over. If an
+upgrade was interrupted after switching the running image, restore the
+desired build with `upgrade local --source DIR` before rerunning the suite.
 
 | Group | What it checks |
 | --- | --- |
@@ -61,6 +63,9 @@ below. The first failure stops the suite and preserves the environment. Use
 | `deletion` | Missing Machine plus deletion taint, permanent bootstrap failure and recovery with fresh inputs |
 
 `upgrade` and `reset` use the lab registry and require a source or Git build.
+`machines` and `upgrade` respect the agent unit's five-start limit and may
+wait for previous starts to age out. The forced-stop test temporarily runs a
+nonresponsive workload in the agent scope via a `/run` systemd drop-in.
 For `kubectl` operations use the lab kubeconfig. To inspect the live agent,
 run `sudo ctr -n aks-flex task exec --exec-id debug --tty aks-flex-node /bin/bash`
 from `flexacllab ssh local`.

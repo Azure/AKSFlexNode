@@ -344,7 +344,7 @@ host, so a machine's start pulls nothing, and doesn't need the agent's daemon.
 - The machines the agent creates run as `kernel_t`: a directory `spc_t` makes
   in `/var/lib/machines` is labeled `var_lib_t`.
 
-The harness's checks fail if the agent's container isn't `spc_t`.
+`flexacllab test lifecycle container` checks that the agent's container runs as `spc_t`.
 
 ## Security
 
