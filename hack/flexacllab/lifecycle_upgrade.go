@@ -74,13 +74,8 @@ func (l *lab) verifyCandidate(image artifact, hash string) error {
 	})
 }
 
-func (l *lab) checkUpgrade() error {
-	original := artifact{repository: "127.0.0.1:5099/aks-flex-node-agent", id: l.Expected["local"]}
+func (l *lab) checkUpgrade(original, good artifact) error {
 	before, err := l.agentHash()
-	if err != nil {
-		return err
-	}
-	good, err := l.candidate(false)
 	if err != nil {
 		return err
 	}

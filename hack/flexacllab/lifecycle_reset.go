@@ -13,15 +13,12 @@ const (
 	imageSelection = "/etc/aks-flex-node/agent-image.env"
 )
 
-func (l *lab) resetAndRejoin(group string) error {
+func (l *lab) resetAndRejoin(group string, image artifact) error {
 	uid, err := l.uid()
 	if err != nil {
 		return err
 	}
-	ref, err := l.localImage()
-	if err != nil {
-		return err
-	}
+	ref := image.repository + "@" + image.id
 	switch group {
 	case "agentreset":
 		if err = l.operation("local", "AgentReset", nil, "Complete", ""); err != nil {
@@ -62,6 +59,11 @@ systemctl cat aks-flex-node-bootstrap.service aks-flex-node-reset.service >/dev/
 			return err
 		}
 	}
+	stop, err := l.serveImage("local", image)
+	if err != nil {
+		return err
+	}
+	defer stop()
 	// Preserve an upgraded selection as well as the original install. The
 	// registry only runs during a pull, so reset exercises cached-image fallback.
 	installed, err := l.remote("local", `sudo -n sed -n 's/^AKS_FLEX_NODE_IMAGE=//p' /etc/sysconfig/aks-flex-node-container`)
@@ -84,6 +86,10 @@ journalctl -b --since "@$since" --no-pager -u aks-flex-node-bootstrap.service -o
 		}
 	} else if err = l.onHost("systemctl start aks-flex-node-bootstrap.service"); err != nil {
 		return fmt.Errorf("rejoin after %s: %w", group, err)
+	}
+	l.Expected["local"] = image.id
+	if err = l.save(); err != nil {
+		return err
 	}
 	if err = l.checkCluster(); err != nil {
 		return err

@@ -65,15 +65,21 @@ func (l *lab) lifecycle(requested []string) error {
 	if err = l.lifecycleLab(); err != nil {
 		return err
 	}
+	ref, err := l.localImage()
+	if err != nil {
+		return err
+	}
+	repository, digest, pinned := strings.Cut(ref, "@")
+	if !pinned || digest != l.Expected["local"] {
+		return errors.New("agent image selection differs from the running artifact")
+	}
+	original := artifact{repository: repository, id: digest}
 	if slices.Contains(groups, "upgrade") || slices.Contains(groups, "reset") {
-		ref, err := l.localImage()
-		if err != nil {
-			return err
-		}
-		if !strings.HasPrefix(ref, "127.0.0.1:5099/aks-flex-node-agent@") {
+		if repository != "127.0.0.1:5099/aks-flex-node-agent" {
 			return errors.New("upgrade and offline reset require a local source or Git build")
 		}
 	}
+	var candidate artifact
 	l.heading("Container lifecycle · " + l.node("local"))
 	for _, group := range groups {
 		err := l.step(group, func() error {
@@ -89,9 +95,18 @@ func (l *lab) lifecycle(requested []string) error {
 			case "machines":
 				return l.machines()
 			case "upgrade":
-				return l.checkUpgrade()
+				candidate, err = l.candidate(false)
+				if err != nil {
+					return err
+				}
+				return l.checkUpgrade(original, candidate)
 			default:
-				return l.resetAndRejoin(group)
+				// Exercise an explicit alternative image when the next reset
+				// will restore the original installation from cache.
+				if group == "agentreset" && candidate.id != "" && slices.Contains(groups, "reset") {
+					return l.resetAndRejoin(group, candidate)
+				}
+				return l.resetAndRejoin(group, original)
 			}
 		})
 		if err != nil {
