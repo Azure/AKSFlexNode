@@ -14,6 +14,8 @@ Azure Container Linux mounts `/usr` read-only and is provisioned only by Ignitio
 
 In containers, the agent keeps its configuration, its commands, the `aks-flex-node-agent.service` unit, MachineOperations, repave, and reset. This page covers what differs. For how it works, see the [design](../../hack/acl-container/DESIGN.md).
 
+For development and smoke tests on a disposable kind or AKS cluster, see [flexacllab](../../hack/flexacllab/README.md).
+
 ## Requirements
 
 - **Azure Container Linux 3.0.20261026 or later.** Its SELinux policy lets the agent's containers reach the host's systemd, and it labels containerd's files, so the containers run in the domain that policy applies to. The agent doesn't run correctly on earlier builds.
