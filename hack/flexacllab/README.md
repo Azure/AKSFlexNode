@@ -52,11 +52,6 @@ and [native](../acl/README.md) harnesses for the full lifecycle suites.
 
 ## AKS and hybrid
 
-For hybrid container installs, use an agent with the [Azure Arc discovery
-fix](https://github.com/Azure/AKSFlexNode/pull/516). Earlier images can fail
-with `Identity not found` even when the Arc host is connected. Use `--ref`
-or `--source` to select a compatible build.
-
 Use Azure CLI 2.90+ with `aks-preview` 22.0.0b8 or newer. Sign in and select
 the intended subscription first. Register `AKSFlexNodePreview` and
 `PutMachinePreview`, then register `Microsoft.ContainerService`. You need
@@ -109,7 +104,7 @@ log retrieval during lab validation:
 | --- | --- | --- | --- |
 | KVM `3.20261027.1` | `3.0.20261026` | Source container and native binary | Enforcing |
 | KVM `3.20261217.13` | `3.0.20261215` | Published `v0.5.0` container | Enforcing |
-| KVM `3.20261217.13` | `3.0.20261215` | Source container with Arc discovery fix, hybrid | Enforcing |
+| KVM `3.20261217.13` | `3.0.20261215` | Source container, Azure Arc identity | Enforcing |
 | Azure MSHV `3.20261217.13` | `3.0.20261215` | Source container, VM managed identity | Disabled by image |
 
 The gallery version and `VERSION_ID` are different identifiers. `inspect`
