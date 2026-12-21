@@ -112,7 +112,7 @@ func TestOCIRepaveSavesAlternateSlotBeforeRetire(t *testing.T) {
 							Version: "1.35.0",
 						},
 					},
-					GoalState: &goalstates.MachineGoalState{},
+					GoalState: &goalstates.MachineGoalState{NodeStart: &goalstates.NodeStart{}},
 				}, nil
 			}
 			_, err := r.executeGoalState(t.Context(), aksmachine.GoalState{

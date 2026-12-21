@@ -31,6 +31,10 @@ type State struct {
 	Isolation  isolation.Mode           `json:"isolation,omitempty"`
 	NodeConfig *agentconfig.AgentConfig `json:"nodeConfig,omitempty"`
 
+	// Nspawn rebuilds its kubelet flags on restart and registry-auth changes
+	// instead of retaining the full applied NodeConfig.
+	NSpawnGPUInstanceType string `json:"nspawnGPUInstanceType,omitempty"`
+
 	AppliedSettingsVersion    string `json:"appliedSettingsVersion,omitempty"`
 	AppliedKubernetesVersion  string `json:"appliedKubernetesVersion,omitempty"`
 	PreviousSettingsVersion   string `json:"previousSettingsVersion,omitempty"`
