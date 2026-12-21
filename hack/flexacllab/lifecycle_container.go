@@ -115,21 +115,24 @@ rm -f ` + owner + `
 rmdir /opt/azcmagent`)
 		result = errors.Join(result, cleanup)
 	}()
-	if err := l.onHost("install -D -m 0755 /dev/null " + marker + "\ninstall -D -m 0640 /dev/null " + challengeDir + "/lab-before"); err != nil {
+	if err := l.onHost(`install -D -m 0755 /dev/null ` + marker + `
+install -D -m 0640 /dev/null ` + challengeDir + `/lab-before
+printf before > ` + challengeDir + `/lab-before`); err != nil {
 		return err
 	}
 	if err := l.restartAgent(); err != nil {
 		return err
 	}
-	if err := l.onHost("touch " + challengeDir + "/lab-after"); err != nil {
+	if err := l.onHost("umask 027; printf after > " + challengeDir + "/lab-after"); err != nil {
 		return err
 	}
 	_, err := l.inAgent(`for path in ` + marker + ` ` + challengeDir + `/{lab-before,lab-after}; do
   test "$path" -ef "/host$path"
 done
+test "$(cat ` + challengeDir + `/{lab-before,lab-after})" = beforeafter
 if touch ` + marker + ` || touch ` + challengeDir + `/lab-write; then exit 1; fi`)
 	if err != nil {
-		return fmt.Errorf("read-only Arc discovery and challenge mounts (requires the Arc discovery fix): %w", err)
+		return fmt.Errorf("verify read-only Arc discovery and challenge mounts: %w", err)
 	}
 	return nil
 }

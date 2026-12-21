@@ -33,11 +33,11 @@ and the [native harness](../acl/README.md) for the temporary binary install.
 Use a disposable **local kind lab with a containerized source build**. The suite
 checks the VM UUID, kind container ID and cluster CA before changing the worker.
 It replaces Nodes, reboots the guest and resets the agent. It refuses Azure,
-hybrid and native labs. Use a checkout containing the [Arc discovery fix](https://github.com/Azure/AKSFlexNode/pull/516)
-for the `machines` group.
+hybrid and native labs. The `machines` group uses temporary stand-ins for
+Arc's discovery file and challenge directory. No Azure subscription is needed.
 
 ```sh
-flexacllab up --environment local --source . --image ./acl.qcow2
+flexacllab up --environment local --image ./acl.qcow2
 flexacllab test lifecycle container cluster
 flexacllab test lifecycle --log-file
 flexacllab down
