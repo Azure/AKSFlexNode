@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/Azure/AKSFlexNode/pkg/config"
+	corev1 "k8s.io/api/core/v1"
 )
 
 // GoalState is the local agent representation of ARM machine desired settings.
@@ -59,6 +60,9 @@ func GoalStateFromConfig(cfg *config.Config) (GoalState, error) {
 			ImageGCHighThreshold: cfg.Node.Kubelet.ImageGCHighThreshold,
 			ImageGCLowThreshold:  cfg.Node.Kubelet.ImageGCLowThreshold,
 		},
+	}
+	if cfg.DetectGPUInstanceType() {
+		delete(goal.NodeLabels, corev1.LabelInstanceTypeStable)
 	}
 	if err := goal.validate(); err != nil {
 		return GoalState{}, err
