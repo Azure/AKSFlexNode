@@ -24,7 +24,7 @@ done`); err != nil {
 	}
 	if _, err := l.inAgent(`grep -q ':spc_t:' /proc/self/attr/current
 test ! / -ef /host
-test /proc/self/ns/pid -ef /proc/1/ns/pid
+test /proc/self/ns/pid -ef /host/proc/1/ns/pid
 for dir in /etc/aks-flex-node /etc/systemd /var/lib/machines /run /opt/unbounded; do
   test "$dir" -ef "/host$dir"
 done
