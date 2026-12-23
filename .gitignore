@@ -60,6 +60,8 @@ __pycache__/
 
 # qemu vm state
 .vm
+.flexacllab/
+.flexacllab-*/
 
 # local dev
 *.kubeconfig

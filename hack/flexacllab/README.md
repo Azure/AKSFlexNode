@@ -1,0 +1,159 @@
+# flexacllab
+
+Run the commands below from the AKSFlexNode repository root on Linux amd64.
+The lab builds the current checkout by default. Workers use nspawn isolation
+whether the agent itself runs in a container (default) or as a native binary.
+
+```sh
+make flexacllab
+export PATH="$PWD/hack/bin:$PATH"
+flexacllab check --environment local
+flexacllab up --image /absolute/path/to/acl.qcow2 --log-file
+flexacllab status
+flexacllab inspect all
+flexacllab test smoke
+kubectl --kubeconfig="$(flexacllab kubeconfig)" get nodes
+flexacllab ssh local
+flexacllab logs local
+flexacllab stop local
+flexacllab start local
+flexacllab down
+```
+
+`test smoke` verifies registration, Node readiness and the running artifact,
+then schedules a BusyBox pod on each worker and checks its output through
+`kubectl logs`. Use `test smoke azure` or `test smoke local` to select one
+worker in a hybrid lab. It leaves failed probes for inspection. `inspect` reads host,
+agent, kubelet, certificate and Trident facts where available. It does not
+configure updates. Use the existing [container](../acl-container/README.md)
+and [native](../acl/README.md) harnesses for the full lifecycle suites.
+
+## Prerequisites
+
+* Go as specified in `go.mod`, Git, OpenSSH, tar, Podman and kubectl (1.31+).
+  Source builds need access to the registries in `Dockerfile.aks-flex-node-agent`.
+  Butane is run from `quay.io/coreos/butane:v0.29.0`.
+* Local and hybrid: access to `/dev/kvm`, `qemu-system-x86_64` with user
+  networking, `qemu-img` and OVMF. Allow four vCPUs
+  and 4 GiB of memory for the VM. Use an unbooted ACL KVM qcow2; keep its
+  backing file in place until `down`. The writable disk is a separate overlay.
+* Local kind: kind CLI, rootful Podman and noninteractive `sudo` for kind,
+  Podman, `ip`, `nsenter`, `iptables` and kubeconfig ownership. A second NIC
+  on a private bridge connects the VM and control plane at `192.168.118.10`
+  and `.2`. The lab permits forwarding within this bridge only. QEMU user
+  networking carries SSH and Internet traffic. For `kubectl logs`, the lab
+  checks the local worker's signed serving CSR against its node identity,
+  DNS name, bridge IP and usages before approving it in kind. The lab waits
+  for a successful kubelet health check through the API server before reporting
+  the worker ready.
+* Supplying `--image` to local mode skips Azure entirely. Omitting it on `up`
+  uses Azure CLI to export a shared gallery disk in a new, billable resource
+  group and caches the converted qcow2 under `images/`. Local mode deletes
+  the export group after conversion. `check` without an image in local mode
+  checks workstation prerequisites only.
+
+## AKS and hybrid
+
+Use Azure CLI 2.90+ with `aks-preview` 22.0.0b8 or newer. Sign in and select
+the intended subscription first. Register `AKSFlexNodePreview` and
+`PutMachinePreview`, then register `Microsoft.ContainerService`. You need
+access to the ACL gallery, AKS admin credentials, resource creation and pool
+role assignment permissions. The Azure worker accepts SSH from `CorpNetPublic`.
+Hybrid also needs `ip`, `rpm2cpio`, permission to onboard machines to Arc and the
+`Microsoft.HybridCompute`, `Microsoft.GuestConfiguration` and
+`Microsoft.HybridConnectivity` providers registered.
+
+```sh
+flexacllab check --environment azure
+flexacllab up --environment azure --state-dir .flexacllab-azure
+flexacllab --state-dir .flexacllab-azure inspect azure
+flexacllab --state-dir .flexacllab-azure down
+
+flexacllab check --environment hybrid
+flexacllab up --environment hybrid
+flexacllab test smoke
+flexacllab down
+```
+
+Each AKS lab creates a dedicated resource group, VNet, AKS cluster with one
+system node, Unbounded networking, a FlexNodes pool and an ACL VM with a
+system-assigned managed identity. Hybrid adds a public WireGuard gateway pool
+and a local ACL VM with an Arc identity in the same FlexNodes pool. Both use
+AKS-RP bootstrap data. Registration checks the ARM Machine state, the Node
+name, and the resource ID and pool on its projected Machine. These resources
+incur charges until deleted. Keep the group dedicated to the lab: `down`
+deletes the entire group after checking its saved subscription and owner tag.
+
+On first `up`, hybrid mode reserves 80 bytes for WireGuard on the workstation's
+outbound IPv4 interface and caps the tunnel MTU at 1280. Both gateway resources
+reuse the saved value. If your VPN or route changes, run `up --tunnel-mtu 0`
+to redetect it, or specify a value such as `--tunnel-mtu 1200` for a 1280-byte
+path. An oversized tunnel can let a node join but cause `kubectl logs` to time out.
+
+The default `westus2` development gallery build is `3.20261217.13`, using
+`acl-1es-eval-mshv` on Azure and `acl-1es-eval-kvm` locally. Override with
+`--gallery`, `--acl-version` and `--location` on first use. Supply a numeric
+gallery version. Both `3.20261027.1` and `3.20261217.13` KVM builds selected
+Azure metadata even with ACLSEED attached. The lab passes an Ignition URL to systemd-stub via
+SMBIOS on first boot. Only the public SSH key, network settings and production
+Butane installation files are provisioned at boot. Bootstrap credentials are
+delivered separately over SSH.
+
+The following combinations passed Node readiness, a scheduled workload and
+log retrieval during lab validation:
+
+| Gallery platform and version | Observed `VERSION_ID` | Agent | SELinux |
+| --- | --- | --- | --- |
+| KVM `3.20261027.1` | `3.0.20261026` | Source container and native binary | Enforcing |
+| KVM `3.20261217.13` | `3.0.20261215` | Published `v0.5.0` container | Enforcing |
+| KVM `3.20261217.13` | `3.0.20261215` | Source container, Azure Arc identity | Enforcing |
+| Azure MSHV `3.20261217.13` | `3.0.20261215` | Source container, VM managed identity | Disabled by image |
+
+The gallery version and `VERSION_ID` are different identifiers. `inspect`
+also shows `IMAGE_VERSION` when the image provides it.
+
+## Developing the agent
+
+```sh
+flexacllab up --source .
+flexacllab upgrade all --source .
+flexacllab upgrade local --ref main
+flexacllab upgrade all --version v0.5.0
+
+flexacllab --state-dir .flexacllab-native up --agent-mode native --image ./acl.qcow2
+flexacllab --state-dir .flexacllab-native upgrade local --binary ./aks-flex-node-linux-amd64
+```
+
+Choose one of `--source DIR`, `--ref BRANCH|TAG|FULL_SHA`, `--version TAG`
+(requires GitHub CLI), or `--binary FILE` (native only). A container release
+must publish a pinned image in its release notes. Source images are pushed to a
+loopback-only registry. Its layers are copied over SSH to a temporary guest
+registry on `127.0.0.1:5099` during bootstrap or upgrade. Before copying, the
+lab prunes untagged registry history. It clears the temporary guest registry
+after use. This also works on ACL builds with SSH forwarding disabled.
+Container upgrades use an `AgentUpgrade` MachineOperation and the manifest
+digest. Native upgrades use the candidate binary's preflight and activation.
+An identical running artifact skips activation.
+
+## State and troubleshooting
+
+Use the same `--state-dir` on each invocation. Keep it outside `cmd/`, `pkg/`
+and `scripts/` in the selected agent source: these directories are included
+in image builds. The default `.flexacllab/`
+is private. `state.json` records identity and configuration; the owner-specific
+subdirectory contains the lab kubeconfig, SSH key and disposable files. Keep
+the directory in place. Repeating `up` reuses the saved environment. Use a
+different directory to change the topology, image or installation mode.
+
+`flexacllab kubeconfig` prints only the absolute path. To scope subsequent
+commands in your current shell, run `export KUBECONFIG="$(flexacllab kubeconfig)"`.
+The lab passes its own path to kind, kubectl and `az aks get-credentials`.
+
+`-v` shows command names, durations and exit codes. `--log-file` or
+`FLEXACLLAB_LOG_FILE=true` writes this trace even without `-v`. `NO_COLOR`
+and `--no-color` disable terminal effects. The trace omits command payloads,
+arguments and subprocess output. `logs TARGET` shows service transitions,
+task names and systemd status;
+for detailed diagnostics use `ssh TARGET` and inspect the bootstrap and agent
+units on the host. Keep console logs and state private. Failures retain the
+environment. `down` preserves logs and cached ACL images and can be repeated.
