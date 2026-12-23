@@ -2,16 +2,88 @@ package daemon
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"log/slog"
 	"maps"
 	"slices"
 	"strings"
 
 	"github.com/Azure/AKSFlexNode/pkg/config"
+	"github.com/Azure/AKSFlexNode/pkg/internal/agentdeployment"
+	"github.com/Azure/AKSFlexNode/pkg/internal/gpu"
 	agentconfig "github.com/Azure/unbounded/pkg/agent/config"
+	"github.com/Azure/unbounded/pkg/agent/goalstates"
 	"github.com/Azure/unbounded/pkg/agent/isolation"
+	corev1 "k8s.io/api/core/v1"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 )
+
+// PrepareWorkerConfig captures a fresh bootstrap or repave after host discovery.
+// Detection affects kubelet registration only, not the earlier Machine PUT.
+func (s *State) PrepareWorkerConfig(ctx context.Context, log *slog.Logger, resolved config.ResolvedMachineGoal) {
+	s.prepareWorkerConfig(ctx, log, resolved, detectGPUInstanceType)
+}
+
+func detectGPUInstanceType(ctx context.Context, host goalstates.NvidiaHost) (string, error) {
+	if agentdeployment.Containerized() {
+		return "", fmt.Errorf("agent container may only see a subset of host GPUs")
+	}
+	inventory, err := gpu.Query(ctx, host.NvidiaSMIPath, host.GPUDevicePaths)
+	if err != nil {
+		return "", err
+	}
+	return inventory.InstanceType(ctx)
+}
+
+func (s *State) prepareWorkerConfig(ctx context.Context, log *slog.Logger, resolved config.ResolvedMachineGoal, detect func(context.Context, goalstates.NvidiaHost) (string, error)) {
+	// A retry must not mistake detected output for manual input. Each repave
+	// starts with a new State, so it always gets a fresh probe.
+	if s.InstanceTypeInput != nil {
+		return
+	}
+	labels := resolved.AgentConfig.Kubelet.Labels
+	s.InstanceTypeInput = config.NewInstanceTypeInput(labels, resolved.DetectGPUInstanceType)
+	if resolved.DetectGPUInstanceType {
+		node := resolved.GoalState.NodeStart
+		var sku string
+		if node.Nvidia.Required {
+			detected, err := detect(ctx, node.Nvidia)
+			if err != nil {
+				log.Warn("skipping GPU instance type", "error", err)
+			} else {
+				sku = detected
+			}
+		}
+		if manual := s.InstanceTypeInput.Manual; manual != nil && (sku == "" || *manual != sku) {
+			log.Warn("ignoring legacy instance type at registration; remove it from node.labels",
+				"label", corev1.LabelInstanceTypeStable, "detectedInstanceType", sku)
+		}
+		setDetectedInstanceType(labels, sku)
+		setDetectedInstanceType(node.Kubelet.NodeLabels, sku)
+		if s.Isolation == isolation.ModeNSpawn {
+			s.NSpawnGPUInstanceType = sku
+		}
+	}
+	if s.Isolation == isolation.ModeNone || s.Isolation == isolation.ModeContainer {
+		s.NodeConfig = resolved.AgentConfig.DeepCopy()
+	}
+}
+
+func (s *State) restoreNSpawnInstanceType(labels map[string]string) {
+	if s.NSpawnGPUInstanceType != "" || (s.InstanceTypeInput != nil && s.InstanceTypeInput.DetectionEnabled) {
+		setDetectedInstanceType(labels, s.NSpawnGPUInstanceType)
+	}
+}
+
+func setDetectedInstanceType(labels map[string]string, sku string) {
+	// Failed detection must not fall back to a potentially misleading label.
+	if sku == "" {
+		delete(labels, corev1.LabelInstanceTypeStable)
+	} else {
+		labels[corev1.LabelInstanceTypeStable] = sku
+	}
+}
 
 // ValidateAgentDeployment checks the worker and agent deployment combination.
 func ValidateAgentDeployment(mode isolation.Mode, containerized bool) error {

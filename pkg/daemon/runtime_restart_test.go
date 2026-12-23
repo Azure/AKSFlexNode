@@ -7,6 +7,7 @@ import (
 
 	"github.com/Azure/AKSFlexNode/pkg/config"
 	"github.com/Azure/unbounded/pkg/agent/goalstates"
+	corev1 "k8s.io/api/core/v1"
 )
 
 func TestRestartUsesAppliedMachineVersion(t *testing.T) {
@@ -22,6 +23,7 @@ func TestRestartUsesAppliedMachineVersion(t *testing.T) {
 	cfg := &config.Config{
 		Bootstrap:  config.BootstrapConfig{Isolation: config.DefaultIsolationMode},
 		Components: config.ComponentsConfig{Kubernetes: "1.35.0"},
+		Node:       config.NodeConfig{Labels: map[string]string{corev1.LabelInstanceTypeStable: "manual"}},
 	}
 	var resolvedMachine, resolvedVersion string
 	h := &machineOperationHandlers{
@@ -29,10 +31,10 @@ func TestRestartUsesAppliedMachineVersion(t *testing.T) {
 		runtime: worker,
 		state:   worker,
 		cfg:     cfg,
-		resolve: func(_ context.Context, _ *slog.Logger, resolved *config.Config, machine string) (config.ResolvedMachineGoal, error) {
+		resolve: func(ctx context.Context, log *slog.Logger, resolved *config.Config, machine string) (config.ResolvedMachineGoal, error) {
 			resolvedMachine = machine
 			resolvedVersion = resolved.Components.Kubernetes
-			return config.ResolvedMachineGoal{GoalState: &goalstates.MachineGoalState{}}, nil
+			return fakeResolveMachine(ctx, log, resolved, machine)
 		},
 	}
 
@@ -44,5 +46,8 @@ func TestRestartUsesAppliedMachineVersion(t *testing.T) {
 	}
 	if cfg.Components.Kubernetes != "1.35.0" {
 		t.Fatal("restart mutated the daemon's startup config")
+	}
+	if got := worker.restartInput.Node.GoalState.NodeStart.Kubelet.NodeLabels[corev1.LabelInstanceTypeStable]; got != "manual" {
+		t.Fatalf("restart of a worker predating input tracking changed the manual label to %q", got)
 	}
 }
