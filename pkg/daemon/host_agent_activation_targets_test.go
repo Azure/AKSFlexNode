@@ -111,6 +111,13 @@ func TestActivationTargetsUseCanonicalConfigAndAppliedMode(t *testing.T) {
 			wantWants: []string{"network-online.target", "systemd-udev-settle.service", "machines.target"},
 		},
 		{
+			name:      "legacy nspawn instance type permits agent upgrade",
+			data:      `{"bootstrap":{"experimental":{"gpuInstanceType":true}},"node":{"labels":{"node.kubernetes.io/instance-type":"manual"}}}`,
+			applied:   isolation.ModeNSpawn,
+			wantAfter: []string{"network-online.target", "systemd-udev-settle.service"},
+			wantWants: []string{"network-online.target", "systemd-udev-settle.service", "machines.target"},
+		},
+		{
 			name:      "configured none and ARC without applied state",
 			data:      `{"bootstrap":{"isolation":"none"},"azure":{"arc":{"enabled":true}}}`,
 			wantAfter: []string{"network-online.target", "systemd-udev-settle.service", "himdsd.service"},
@@ -138,7 +145,7 @@ func TestActivationTargetsUseCanonicalConfigAndAppliedMode(t *testing.T) {
 			data := writeActivationConfig(t, configPath, tc.data)
 			var state *State
 			if tc.applied != "" {
-				state = &State{Isolation: tc.applied}
+				state = &State{Isolation: tc.applied, ActiveMachine: "kube1"}
 			}
 			leaf := &activationTargetService{active: true}
 			service := &flexDaemonActivationService{

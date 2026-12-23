@@ -253,6 +253,12 @@ type BootstrapConfig struct {
 // ExperimentalConfig controls bootstrap opt-ins for preview worker features.
 type ExperimentalConfig struct {
 	ContainerIsolation bool `json:"containerIsolation,omitempty"`
+	GPUInstanceType    bool `json:"gpuInstanceType,omitempty"`
+}
+
+// DetectGPUInstanceType reports whether this host reserves the instance-type label.
+func (c *Config) DetectGPUInstanceType() bool {
+	return c.Bootstrap.Experimental != nil && c.Bootstrap.Experimental.GPUInstanceType
 }
 
 // AdditionalHostMount re-exports the shared agent's host bind-mount config.
@@ -415,10 +421,13 @@ func validateNodeName(name string) error {
 	return nil
 }
 
-// LoadConfig loads configuration from a JSON file.
-// The configPath parameter is required and cannot be empty.
+// LoadConfig validates a JSON configuration for a fresh worker.
 func LoadConfig(configPath string) (*Config, error) {
-	// Require config path to be specified
+	return LoadConfigForWorker(configPath, nil)
+}
+
+// LoadConfigForWorker consults applied state only for a manual label on an opted-in host.
+func LoadConfigForWorker(configPath string, legacyInstanceType func(string) (bool, error)) (*Config, error) {
 	if configPath == "" {
 		return nil, fmt.Errorf("config file path is required")
 	}
@@ -434,6 +443,10 @@ func LoadConfig(configPath string) (*Config, error) {
 	}
 	if err := adaptLegacyConfigData(data, config); err != nil {
 		return nil, fmt.Errorf("adapt legacy config data: %w", err)
+	}
+	input := NewInstanceTypeInput(config.Node.Labels, config.DetectGPUInstanceType())
+	if err := input.Validate(legacyInstanceType); err != nil {
+		return nil, fmt.Errorf("config validation failed: %w", err)
 	}
 	if err := config.validate(); err != nil {
 		return nil, fmt.Errorf("config validation failed: %w", err)

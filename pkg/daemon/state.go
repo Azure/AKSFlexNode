@@ -43,6 +43,33 @@ type State struct {
 	ActiveMachine             string `json:"activeMachine,omitempty"`
 }
 
+// LoadWorkerConfig uses the checksummed applied state, not live Node labels,
+// to distinguish existing manual settings from new overrides.
+func LoadWorkerConfig(ctx context.Context, path string) (*config.Config, error) {
+	store, err := NewFileStateStore()
+	if err != nil {
+		return nil, err
+	}
+	return loadWorkerConfig(ctx, path, store)
+}
+
+func loadWorkerConfig(ctx context.Context, path string, store stateStore) (*config.Config, error) {
+	return config.LoadConfigForWorker(path, func(value string) (bool, error) {
+		state, err := store.Load(ctx)
+		if err != nil {
+			return false, err
+		}
+		return state.legacyInstanceType(value)
+	})
+}
+
+func (s *State) legacyInstanceType(value string) (bool, error) {
+	if s == nil || !validActiveMachine(s.ActiveMachine) {
+		return false, nil
+	}
+	return s.InstanceTypeInput.AllowsManual(value, s.Isolation, s.NodeConfig, s.NSpawnGPUInstanceType), nil
+}
+
 type activeMachine struct {
 	Name  string
 	State *State

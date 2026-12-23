@@ -28,7 +28,7 @@ func NewCommand() *cobra.Command {
 		Short:   "Bootstrap the node and start the agent service",
 		Long:    "Install the systemd unit, bootstrap the AKS worker node, then enable and start the agent daemon through systemd.",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := config.LoadConfig(configPath)
+			cfg, err := daemon.LoadWorkerConfig(cmd.Context(), configPath)
 			if err != nil {
 				return fmt.Errorf("failed to load config from %s: %w", configPath, err)
 			}

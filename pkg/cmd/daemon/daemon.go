@@ -5,7 +5,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/Azure/AKSFlexNode/pkg/config"
 	"github.com/Azure/AKSFlexNode/pkg/daemon"
 	"github.com/Azure/AKSFlexNode/pkg/internal/agentdeployment"
 	"github.com/Azure/AKSFlexNode/pkg/logger"
@@ -29,7 +28,7 @@ func newCommand() *cobra.Command {
 		Long: "Run the long-lived AKS Flex Node daemon with automatic status tracking " +
 			"and self-recovery. This command is intended to be launched by systemd after bootstrap.",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := config.LoadConfig(configPath)
+			cfg, err := daemon.LoadWorkerConfig(cmd.Context(), configPath)
 			if err != nil {
 				return fmt.Errorf("failed to load config from %s: %w", configPath, err)
 			}

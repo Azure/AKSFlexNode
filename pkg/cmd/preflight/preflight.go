@@ -13,6 +13,7 @@ import (
 
 	"github.com/Azure/AKSFlexNode/pkg/arc"
 	"github.com/Azure/AKSFlexNode/pkg/config"
+	"github.com/Azure/AKSFlexNode/pkg/daemon"
 	"github.com/Azure/AKSFlexNode/pkg/internal/agentdeployment"
 	"github.com/Azure/AKSFlexNode/pkg/internal/agentruntime"
 	"github.com/Azure/AKSFlexNode/pkg/logger"
@@ -66,7 +67,7 @@ func (h *handler) execute(ctx context.Context) error {
 		return err
 	}
 
-	cfg, err := config.LoadConfig(h.configPath)
+	cfg, err := daemon.LoadWorkerConfig(ctx, h.configPath)
 	if err != nil {
 		return fmt.Errorf("failed to load config from %s: %w", h.configPath, err)
 	}

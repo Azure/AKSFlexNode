@@ -128,6 +128,7 @@ Earlier configs can contain `azure.arc.machineName`, `azure.arc.resourceGroup`, 
 |------|------|-------------|--------------|
 | `bootstrap.isolation` | string | Worker runtime: `nspawn` (default), `none` (host-native kubelet/containerd), or experimental `container` (OCI worker). Changing modes requires reset. | `none` |
 | `bootstrap.experimental.containerIsolation` | boolean | Required explicit opt-in when `bootstrap.isolation` is `container`. Defaults to `false`. | `true` |
+| `bootstrap.experimental.gpuInstanceType` | boolean | Enable [automatic GPU instance-type labeling](#gpu-instance-type) on this host at registration. Defaults to `false`. | `true` |
 | `bootstrap.ociImage` | string | Optional nspawn rootfs OCI image used during bootstrap. When omitted, the shared agent default image selection is used. | `ghcr.io/example/aks-flex-node-rootfs:ubuntu-24.04` |
 | `bootstrap.offlineArtifacts.source` | string | Optional complete offline binary artifact bundle source. Supports absolute paths, `file://`, and unauthenticated `oci://` artifact references. The value is rendered as a strict Go template with `.KubernetesVersion` and `.KubernetesVersionNoV`. Preflight treats missing host packages as fatal when this is set. | `/opt/aks-flex-node/artifacts/{{ .KubernetesVersion }}` |
 | `bootstrap.additionalHostDevices` | array of strings | Optional extra host device nodes under `/dev` to expose to the nspawn machine in addition to devices discovered automatically by the shared agent. Entries must be clean absolute `/dev/...` paths. | `["/dev/uinput"]` |
@@ -251,6 +252,31 @@ repave, and `Preferred` validates the profile without enabling the service.
 | `node.labels` | object | Labels applied during node registration. | `{ "workload": "edge" }` |
 | `node.taints` | string array | Taints applied during node registration. | `["dedicated=edge:NoSchedule"]` |
 | `node.kubelet` | object | Kubelet-specific settings. | `{}` |
+
+### GPU instance type
+
+By default, the agent preserves `node.kubernetes.io/instance-type` in `node.labels` on new hosts and repaves. To opt in on a host with NVIDIA GPUs, merge this setting into its agent configuration:
+
+```json
+{
+  "bootstrap": {
+    "experimental": {
+      "gpuInstanceType": true
+    }
+  }
+}
+```
+
+The host-installed agent checks the NVIDIA inventory with `nvidia-smi` on bootstrap and repave. It supplies the result to kubelet at registration, not as a custom AKS Machine label.
+
+- On an Azure GPU VM, the agent uses the exact `vmSize` from [Azure Instance Metadata Service](https://learn.microsoft.com/azure/virtual-machines/instance-metadata-service), for example `Standard_NC24ads_A100_v4`. The request goes directly to `169.254.169.254` with a two-second timeout. If it fails, the agent doesn't substitute a `flex-*` value.
+- On other hosts, the agent supports 1, 2, 4, or 8 identical whole A10 (24 GB), A100 (80 GB), or H100 (80 GB) GPUs. For example, eight supported H100s yield `flex-h100-80gb-8x`.
+
+Detection requires matching device counts, model names and memory sizes, with MIG disabled or not applicable on full A10s. A containerized **agent** skips detection because it may see only some GPUs. An isolated **worker** can still use detection with a host-installed agent. If detection fails or is skipped, the agent omits the label rather than falling back to a manual value. Existing driver and readiness checks still apply.
+
+**Migrating a host:** Check workloads that select the old value before opting in. Remove `node.kubernetes.io/instance-type` from `node.labels` in the host's `--config` file and any template that generates it. With detection enabled, a new or changed manual value fails validation. An unchanged entry, or one an older `nspawn` worker can't verify, won't block an upgrade. The agent warns on a conflict and uses the detected value at registration. After registering without the manual entry, you can't add it back while detection is enabled.
+
+The agent reads the setting at startup. Changing it doesn't force a worker restart or update a live Node. Worker restarts reuse the applied detection result; repaves probe again. The agent doesn't revert label edits made with `kubectl`.
 
 ## Kubelet
 
