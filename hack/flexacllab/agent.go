@@ -372,6 +372,38 @@ func (l *lab) runningID(t string) (string, error) {
 	return digest, nil
 }
 
+// After a quick restart, SSH and a stale Node Ready condition can precede
+// both the agent service and its container. Bound the SSH probes as well.
+func (l *lab) waitAgentReady(t string) error {
+	want := l.Expected[t]
+	if want == "" {
+		return fmt.Errorf("no expected agent artifact for %s; run up first", t)
+	}
+	const timeout = 2 * time.Minute
+	ctx, cancel := context.WithTimeout(l.ctx, timeout)
+	defer cancel()
+	probe := *l
+	probe.ctx = ctx
+	var lastErr error
+	err := probe.wait(timeout, func() error {
+		actual, err := probe.runningID(t)
+		if err == nil && actual != want {
+			err = errors.New("running agent does not match expected artifact")
+		}
+		if ctx.Err() == nil {
+			lastErr = err
+		}
+		return err
+	})
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && lastErr != nil {
+			err = fmt.Errorf("%w: %w", err, lastErr)
+		}
+		return fmt.Errorf("waiting for agent on %s: %w; see flexacllab logs %s", t, err, t)
+	}
+	return nil
+}
+
 func (l *lab) upgrade(targets []string, sel selection) error {
 	var a artifact
 	if err := l.step("Prepare candidate", func() error { return l.prepare(sel, &a) }); err != nil {

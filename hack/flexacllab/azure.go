@@ -389,15 +389,11 @@ func (l *lab) ready(t string) error {
 			return fmt.Errorf("%s not Ready; inspect flexacllab logs %s: %w", node, t, err)
 		}
 	}
-	actual, err := l.runningID(t)
-	if err != nil {
+	if err := l.waitAgentReady(t); err != nil {
 		return err
 	}
-	if actual == "" || actual != l.Expected[t] {
-		return errors.New("running agent does not match expected artifact")
-	}
 	if l.Environment == "local" {
-		if err = l.waitKubeletServing(); err != nil {
+		if err := l.waitKubeletServing(); err != nil {
 			return err
 		}
 	}
