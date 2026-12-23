@@ -12,7 +12,7 @@ Azure Container Linux mounts `/usr` read-only and is provisioned only by Ignitio
 - **In containers**, as this page describes. The agent runs as privileged containerd containers of an image that each release publishes. The host gets only systemd units and settings files, and no agent binaries.
 - **On the host**, under `/opt/unbounded/agent`, as [Hosts provisioned by Ignition](getting-started.md#hosts-provisioned-by-ignition) describes. See [The agent on the host](#the-agent-on-the-host) for what differs there.
 
-In containers, the agent keeps its configuration, its commands, the `aks-flex-node-agent.service` unit, MachineOperations, repave, and reset. This page covers what differs. For how it works, see the [design](../../hack/acl-container/DESIGN.md).
+In containers, the agent keeps its configuration, its commands, the `aks-flex-node-agent.service` unit, MachineOperations, repave, and reset. This page covers what differs. For how it works, see the [design](../design/acl-agent-container.md).
 
 For development and smoke tests on a disposable kind or AKS cluster, see [flexacllab](../../hack/flexacllab/README.md).
 

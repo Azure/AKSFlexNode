@@ -2,7 +2,7 @@
 
 > [!WARNING]
 > Azure Container Linux support is experimental, and not for production nodes.
-> See the limits in [Azure Container Linux](../../docs/usage/azure-container-linux.md).
+> See the limits in [Azure Container Linux](../usage/azure-container-linux.md).
 
 On Azure Container Linux (ACL), the agent can run as privileged containerd
 containers of its own image. This document explains how, and why. It calls that
@@ -10,10 +10,10 @@ the **container install**. The **binary install** is the agent installed on the
 host, under `/opt/unbounded/agent`: on Ubuntu, or on ACL through
 [`scripts/aks-flex-node-bootstrap.bu`](../../scripts/aks-flex-node-bootstrap.bu).
 
-- [Azure Container Linux](../../docs/usage/azure-container-linux.md) is how
+- [Azure Container Linux](../usage/azure-container-linux.md) is how
   operators run the container install.
-- [README.md](README.md) is how to run the harness that tests it: what it
-  checks, and the environment it was tested in.
+- [flexacllab](../../hack/flexacllab/README.md) describes the development lab
+  and the lifecycle tests for the container install.
 
 ## Principles
 
@@ -82,7 +82,7 @@ namespace:
 `aks-flex-node-upgrade-check` container of the candidate image.
 
 The agent's four units are embedded in it, in
-[`pkg/daemon/assets`](../../pkg/daemon/assets), so they change with its image.
+[`pkg/internal/agentdeployment/assets`](../../pkg/internal/agentdeployment/assets), so they change with its image.
 The bootstrap and reset units are the install's, in
 [`scripts/aks-flex-node-agent-container.bu`](../../scripts/aks-flex-node-agent-container.bu):
 they run before the agent is installed and after it's removed.
@@ -344,7 +344,7 @@ host, so a machine's start pulls nothing, and doesn't need the agent's daemon.
 - The machines the agent creates run as `kernel_t`: a directory `spc_t` makes
   in `/var/lib/machines` is labeled `var_lib_t`.
 
-The harness's checks fail if the agent's container isn't `spc_t`.
+`flexacllab test lifecycle container` checks that the agent's container runs as `spc_t`.
 
 ## Security
 

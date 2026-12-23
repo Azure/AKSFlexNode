@@ -195,6 +195,7 @@ A bootstrap-token-only config is available for repository evaluation flows, wher
 
 ## Detailed design topics
 
+- [Containerized Agent on Azure Container Linux](design/acl-agent-container.md) - Installation, host mounts, worker lifecycle, SELinux, and OCI image upgrades.
 - [AKS RP And Flex Node Agent Interaction](design/agent-and-aks.md) - Implemented machine reconciliation, lifecycle signals, nspawn repave, and remaining API limitations.
 - [In-Cluster Machine Flow](design/in-cluster-machine.md) - Development and E2E machine endpoint behavior.
 - [Generated Bootstrap Script](design/storage-backed-bootstrap.md) - Bootstrap-data rendering, credential handling, and first-boot behavior.
