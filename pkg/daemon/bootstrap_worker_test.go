@@ -1,16 +1,129 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"log/slog"
+	"maps"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/Azure/AKSFlexNode/pkg/aksmachine"
 	"github.com/Azure/AKSFlexNode/pkg/config"
 	agentconfig "github.com/Azure/unbounded/pkg/agent/config"
+	"github.com/Azure/unbounded/pkg/agent/goalstates"
 	"github.com/Azure/unbounded/pkg/agent/isolation"
+	corev1 "k8s.io/api/core/v1"
 )
+
+func TestWorkerInstanceTypeLifecycle(t *testing.T) {
+	t.Parallel()
+
+	const key = corev1.LabelInstanceTypeStable
+	const sku = "flex-h100-80gb-8x"
+	for _, tc := range []struct {
+		name    string
+		mode    isolation.Mode
+		enabled bool
+		manual  string
+		want    string
+	}{
+		{"manual by default", isolation.ModeNSpawn, false, "manual", "manual"},
+		{"no label by default", isolation.ModeNSpawn, false, "", ""},
+		{"no manual input", isolation.ModeNone, true, "", sku},
+		{"conflicting manual input", isolation.ModeNSpawn, true, "manual", sku},
+		{"matching manual input", isolation.ModeContainer, true, sku, sku},
+		{"failed probe", isolation.ModeNSpawn, true, "manual", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			var logs bytes.Buffer
+			log := slog.New(slog.NewTextHandler(&logs, nil))
+			cfg := &config.Config{Bootstrap: config.BootstrapConfig{Isolation: tc.mode}}
+			cfg.Node.Labels = map[string]string{"workload": "edge"}
+			if tc.manual != "" {
+				cfg.Node.Labels[key] = tc.manual
+			}
+			state := SeededState(aksmachine.GoalState{})
+			if tc.mode == isolation.ModeNSpawn && tc.enabled {
+				previous := &State{InstanceTypeInput: config.NewInstanceTypeInput(nil, true), NSpawnGPUInstanceType: "previous"}
+				state = nextAppliedState(previous, aksmachine.GoalState{}, &activeMachine{Name: "kube2"})
+			}
+			state.Isolation = tc.mode
+			resolved, err := fakeResolveMachine(ctx, log, cfg, state.ActiveMachine)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resolved.DetectGPUInstanceType = tc.enabled
+			node := resolved.GoalState.NodeStart
+			node.Nvidia.Required = true
+			want := maps.Clone(node.Kubelet.NodeLabels)
+			if tc.want == "" {
+				delete(want, key)
+			} else {
+				want[key] = tc.want
+			}
+			probed := false
+			detect := func(context.Context, goalstates.NvidiaHost) (string, error) {
+				if probed || !tc.enabled {
+					t.Fatal("unexpected probe")
+				}
+				probed = true
+				if tc.want == "" {
+					return "", errors.New("no inventory")
+				}
+				return sku, nil
+			}
+			state.prepareWorkerConfig(ctx, log, resolved, detect)
+			state.prepareWorkerConfig(ctx, log, resolved, detect)
+			if probed != tc.enabled || strings.Contains(logs.String(), "no inventory") != (tc.enabled && tc.want == "") {
+				t.Fatalf("probed = %t, logs = %s", probed, logs.String())
+			}
+			if !maps.Equal(node.Kubelet.NodeLabels, want) || !maps.Equal(resolved.AgentConfig.Kubelet.Labels, want) || cfg.Node.Labels[key] != tc.manual {
+				t.Fatalf("registration labels = %v, SDK labels = %v, config = %v", node.Kubelet.NodeLabels, resolved.AgentConfig.Kubelet.Labels, cfg.Node.Labels)
+			}
+			if strings.Contains(logs.String(), "ignoring legacy") != (tc.enabled && tc.manual != "" && tc.manual != tc.want) {
+				t.Fatalf("unexpected conflict warnings: %s", logs.String())
+			}
+			store, err := newFileStateStore(filepath.Join(t.TempDir(), "state.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Save(ctx, state); err != nil {
+				t.Fatal(err)
+			}
+			applied, err := store.Load(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(applied.InstanceTypeInput, config.NewInstanceTypeInput(cfg.Node.Labels, tc.enabled)) {
+				t.Fatalf("saved input = %+v", applied.InstanceTypeInput)
+			}
+			active, err := registryAuthActive(ctx, cfg, store)
+			if err != nil || !maps.Equal(active.Config.Kubelet.Labels, want) {
+				t.Fatalf("registry auth lost registration labels: %v", err)
+			}
+			worker := &fakeWorkerRuntime{}
+			h := machineOperationHandlers{cfg: cfg, state: store, runtime: worker, log: log, resolve: fakeResolveMachine}
+			if err := h.restartNode(ctx); err != nil {
+				t.Fatal(err)
+			}
+			restarted := worker.restartInput.Node
+			if tc.mode == isolation.ModeNSpawn {
+				if applied.NodeConfig != nil || !maps.Equal(restarted.GoalState.NodeStart.Kubelet.NodeLabels, want) {
+					t.Fatal("nspawn restart did not rebuild the applied labels")
+				}
+			} else if !maps.Equal(restarted.Config.Kubelet.Labels, want) {
+				t.Fatal("restart lost applied labels")
+			}
+		})
+	}
+}
 
 func TestContainerizedAgentModeValidation(t *testing.T) {
 	t.Parallel()
