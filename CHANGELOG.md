@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Opt individual hosts into [automatic GPU instance-type labeling](docs/usage/configuration.md#gpu-instance-type) at kubelet registration with `bootstrap.experimental.gpuInstanceType`. Detection is off by default, so existing templates and manual labels continue to work.
+
 ### Fixed
 
 - Fix Azure Arc managed identity discovery during bootstrap and ARM Machine registration for the containerized agent on Azure Container Linux.

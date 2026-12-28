@@ -271,5 +271,9 @@ func (t testTask) Do(context.Context) error {
 func fakeResolveMachine(_ context.Context, _ *slog.Logger, cfg *config.Config, slot string) (config.ResolvedMachineGoal, error) {
 	ac := config.ToAgentConfig(cfg, slot)
 	node := &goalstates.NodeStart{Kubelet: goalstates.Kubelet{NodeLabels: maps.Clone(ac.Kubelet.Labels)}}
-	return config.ResolvedMachineGoal{AgentConfig: ac, GoalState: &goalstates.MachineGoalState{NodeStart: node}}, nil
+	return config.ResolvedMachineGoal{
+		AgentConfig:           ac,
+		GoalState:             &goalstates.MachineGoalState{NodeStart: node},
+		DetectGPUInstanceType: cfg.DetectGPUInstanceType(),
+	}, nil
 }

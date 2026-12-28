@@ -295,6 +295,7 @@ func ResolveMachineGoalState(ctx context.Context, log *slog.Logger, cfg *Config,
 		AgentConfig:            agentCfg,
 		GoalState:              gs,
 		ContainerImageArchives: containerImageArchives,
+		DetectGPUInstanceType:  cfg.DetectGPUInstanceType(),
 	}, nil
 }
 

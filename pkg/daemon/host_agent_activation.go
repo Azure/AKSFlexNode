@@ -91,7 +91,7 @@ func (s *flexDaemonActivationService) Preflight(ctx context.Context, currentBina
 		return agentbinary.ServicePlan{}, fmt.Errorf("load applied worker state: %w", err)
 	}
 
-	cfg, err := config.LoadConfig(s.configPath)
+	cfg, err := config.LoadConfigForWorker(s.configPath, state.legacyInstanceType)
 	if err != nil {
 		return agentbinary.ServicePlan{}, fmt.Errorf("load host agent configuration: %w", err)
 	}

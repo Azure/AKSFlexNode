@@ -30,6 +30,9 @@ AKS Flex Node joins a prepared host to an AKS cluster. For GPU hosts there are t
 
 Plan for both before you start.
 
+> [!NOTE]
+> This lab pins AKS Flex Node `v0.3.0`, which does **not** include [automatic GPU instance-type labeling](../usage/configuration.md#gpu-instance-type). In builds that support it, `bootstrap.experimental.gpuInstanceType` opts a host into setting `node.kubernetes.io/instance-type` at registration. This is separate from the `nvidia.com/gpu.product` and `nvidia.com/gpu.count` labels that GPU Feature Discovery (GFD) adds below. It doesn't replace the device plugin.
+
 ## Before you begin
 
 - An Azure subscription and AKS cluster with `kubectl` admin access.

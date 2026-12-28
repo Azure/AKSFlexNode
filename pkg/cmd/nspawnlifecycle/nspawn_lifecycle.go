@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 
 	"github.com/spf13/cobra"
 
 	flexconfig "github.com/Azure/AKSFlexNode/pkg/config"
+	"github.com/Azure/AKSFlexNode/pkg/daemon"
 	"github.com/Azure/AKSFlexNode/pkg/internal/agentdeployment"
 	agentconfig "github.com/Azure/unbounded/pkg/agent/config"
 	"github.com/Azure/unbounded/pkg/agent/goalstates"
@@ -116,9 +118,10 @@ func newLifecycle(log *slog.Logger, configPath string) (*sharedlifecycle.Lifecyc
 }
 
 func configLoader(configPath string) sharedlifecycle.ConfigLoader {
-	return func(_ context.Context, machineName string) (*agentconfig.AgentConfig, bool, error) {
-		cfg, err := flexconfig.LoadConfig(configPath)
-		if errors.Is(err, os.ErrNotExist) {
+	return func(ctx context.Context, machineName string) (*agentconfig.AgentConfig, bool, error) {
+		cfg, err := daemon.LoadWorkerConfig(ctx, configPath)
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) && pathErr.Path == filepath.Clean(configPath) && errors.Is(err, os.ErrNotExist) {
 			return nil, false, nil
 		}
 		if err != nil {

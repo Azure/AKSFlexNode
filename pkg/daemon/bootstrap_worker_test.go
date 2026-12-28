@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"maps"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -18,6 +19,102 @@ import (
 	"github.com/Azure/unbounded/pkg/agent/isolation"
 	corev1 "k8s.io/api/core/v1"
 )
+
+func TestLoadWorkerConfigInstanceType(t *testing.T) {
+	t.Parallel()
+
+	const key = corev1.LabelInstanceTypeStable
+	const enabled = `{"experimental":{"gpuInstanceType":true}}`
+	const manual = `{"workload":"edge","node.kubernetes.io/instance-type":"manual"}`
+	const removed = `{"workload":"edge"}`
+	previous := config.NewInstanceTypeInput(map[string]string{key: "manual"}, false)
+	for _, tc := range []struct {
+		name      string
+		bootstrap string
+		labels    string
+		state     *State
+		reject    bool
+	}{
+		{"default template", `{}`, manual, nil, false},
+		{"disabled template", `{"experimental":{"gpuInstanceType":false}}`, manual, nil, false},
+		{"new override", enabled, manual, nil, true},
+		{"incomplete worker", enabled, manual, &State{InstanceTypeInput: previous}, true},
+		{"legacy nspawn", enabled, manual, &State{ActiveMachine: "kube1"}, false},
+		{"detected only", enabled, manual, &State{ActiveMachine: "kube1", NSpawnGPUInstanceType: "manual"}, true},
+		{"opt in", enabled, manual, &State{ActiveMachine: "kube1", InstanceTypeInput: previous}, false},
+		{"changed override", enabled, `{"node.kubernetes.io/instance-type":"other"}`, &State{ActiveMachine: "kube1", InstanceTypeInput: previous}, true},
+		{"removal", enabled, removed, &State{ActiveMachine: "kube1", InstanceTypeInput: previous}, false},
+		{"reintroduced", enabled, manual, &State{ActiveMachine: "kube1", InstanceTypeInput: config.NewInstanceTypeInput(nil, true)}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			path := filepath.Join(dir, "config.json")
+			writeActivationConfig(t, path, `{"bootstrap":`+tc.bootstrap+`,"components":{"kubernetes":"1.35.0"},"node":{"labels":`+tc.labels+`}}`)
+			store, err := newFileStateStore(filepath.Join(dir, "state.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.state != nil {
+				if err := store.Save(t.Context(), tc.state); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg, err := loadWorkerConfig(t.Context(), path, store)
+			if tc.reject {
+				if err == nil || !strings.Contains(err.Error(), `remove "`+key+`" from node.labels`) {
+					t.Fatalf("expected removal guidance, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			goal, err := aksmachine.GoalStateFromConfig(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := map[string]string{"workload": "edge"}
+			if tc.bootstrap != enabled {
+				want[key] = "manual"
+			}
+			if !maps.Equal(goal.NodeLabels, want) || cfg.DetectGPUInstanceType() != (tc.bootstrap == enabled) {
+				t.Fatalf("Machine labels = %v, detection = %t", goal.NodeLabels, cfg.DetectGPUInstanceType())
+			}
+			if tc.labels == manual && cfg.Node.Labels[key] != "manual" {
+				t.Fatal("Machine goal mutated the manual registration input")
+			}
+		})
+	}
+}
+
+func TestInstanceTypeLookupRequiresValidStateOnlyForOverrides(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	statePath := filepath.Join(dir, "state.json")
+	store, err := newFileStateStore(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const labels = `"node":{"labels":{"node.kubernetes.io/instance-type":""}}`
+	const optIn = `"bootstrap":{"experimental":{"gpuInstanceType":true}}`
+	for _, data := range []string{`{` + labels + `}`, `{` + optIn + `}`} {
+		writeActivationConfig(t, path, data)
+		if _, err := loadWorkerConfig(t.Context(), path, store); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeActivationConfig(t, path, `{`+optIn+`,`+labels+`}`)
+	if _, err := loadWorkerConfig(t.Context(), path, store); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected missing checksum, got %v", err)
+	}
+}
 
 func TestWorkerInstanceTypeLifecycle(t *testing.T) {
 	t.Parallel()
@@ -45,6 +142,7 @@ func TestWorkerInstanceTypeLifecycle(t *testing.T) {
 			var logs bytes.Buffer
 			log := slog.New(slog.NewTextHandler(&logs, nil))
 			cfg := &config.Config{Bootstrap: config.BootstrapConfig{Isolation: tc.mode}}
+			cfg.Bootstrap.Experimental = &config.ExperimentalConfig{GPUInstanceType: tc.enabled}
 			cfg.Node.Labels = map[string]string{"workload": "edge"}
 			if tc.manual != "" {
 				cfg.Node.Labels[key] = tc.manual
@@ -59,7 +157,6 @@ func TestWorkerInstanceTypeLifecycle(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			resolved.DetectGPUInstanceType = tc.enabled
 			node := resolved.GoalState.NodeStart
 			node.Nvidia.Required = true
 			want := maps.Clone(node.Kubelet.NodeLabels)
