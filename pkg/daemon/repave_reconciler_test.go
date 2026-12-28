@@ -261,5 +261,5 @@ func (t testTask) Do(context.Context) error {
 }
 
 func fakeResolveMachine(context.Context, *slog.Logger, *config.Config, string) (config.ResolvedMachineGoal, error) {
-	return config.ResolvedMachineGoal{GoalState: &goalstates.MachineGoalState{}}, nil
+	return config.ResolvedMachineGoal{GoalState: &goalstates.MachineGoalState{NodeStart: &goalstates.NodeStart{}}}, nil
 }

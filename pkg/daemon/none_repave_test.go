@@ -127,7 +127,7 @@ func TestNoneRepaveSavesBeforeCommitAndCleansHub(t *testing.T) {
 						Isolation: "none",
 						Cluster:   agentconfig.AgentClusterConfig{Version: "1.35.0"},
 					},
-					GoalState: &goalstates.MachineGoalState{},
+					GoalState: &goalstates.MachineGoalState{NodeStart: &goalstates.NodeStart{}},
 				}, nil
 			}
 			_, err := r.executeGoalState(t.Context(), aksmachine.GoalState{SettingsVersion: "new", KubernetesVersion: "1.35.0"})

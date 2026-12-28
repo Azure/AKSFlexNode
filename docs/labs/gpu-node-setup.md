@@ -30,6 +30,21 @@ AKS Flex Node joins a prepared host to an AKS cluster. For GPU hosts there are t
 
 Plan for both before you start.
 
+### Automatic GPU instance type (development builds only)
+
+This feature isn't part of the pinned `v0.3.0` lab or its validation results. Before kubelet registration, the host-installed agent checks the NVIDIA inventory with `nvidia-smi`. An explicitly configured `node.kubernetes.io/instance-type` takes precedence. Otherwise:
+
+- **Azure GPU VM:** The agent recognizes the [Azure public cloud chassis asset tag](https://learn.microsoft.com/azure/virtual-machines/identify-azure-vm-from-guest) or cloud-init's `azure` cloud ID. It reads `vmSize` from Azure Instance Metadata Service and uses the exact value, for example `Standard_NC24ads_A100_v4`. If the lookup fails, the agent warns and continues without a label. It never substitutes a Flex SKU for a detected Azure VM.
+- **Other NVIDIA hosts:** For 1, 2, 4, or 8 identical whole GPUs, the agent generates a GPU-only label such as `flex-a10-24gb-1x` or `flex-h100-80gb-8x`. It recognizes 24 GB A10 GPUs (22,528 to 24,576 MiB reported per GPU) and 80 GB A100 or H100 GPUs (80,896 to 81,920 MiB).
+
+Both paths require matching device counts, identical model names and memory totals, and current and pending MIG modes disabled. Because A10 doesn't support MIG, the agent also accepts matching `N/A` or `[N/A]` modes for `NVIDIA A10`, `NVIDIA A10-24Q`, and `NVIDIA A10-24C` with full-size memory. [Fractional A10 profiles](https://learn.microsoft.com/azure/virtual-machines/sizes/gpu-accelerated/nvadsa10v5-series#accelerators) don't qualify on either path.
+
+The agent warns and skips the label for incomplete or unsupported inventories, failed queries, or containerized agents. A host-installed agent can detect GPUs for an isolated worker. Hosts without NVIDIA GPUs skip detection. Existing driver and readiness checks still apply.
+
+The label stays out of the AKS Machine goal. Repaves probe again. Worker restarts and in-place reapplications reuse the installed label; kubelet registration flags don't update an existing Node. The agent doesn't need GFD to generate the instance type and doesn't set `nvidia.com/*` labels. The steps below use GFD for those separate labels and the device plugin for schedulable GPUs.
+
+**Private or confidential Azure VMs:** The size lookup goes directly to [IMDS](https://learn.microsoft.com/azure/virtual-machines/instance-metadata-service) (`169.254.169.254:80`) with a two-second timeout. It needs neither internet access nor a proxy. If the primary NIC is down, a guest firewall blocks IMDS, or an NSG explicitly denies `AzurePlatformIMDS`, the agent skips the automatic label. Bootstrap still needs the AKS API and, when using Azure VM managed identity, IMDS for authentication.
+
 ## Before you begin
 
 - An Azure subscription and AKS cluster with `kubectl` admin access.

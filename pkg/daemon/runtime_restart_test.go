@@ -17,6 +17,7 @@ func TestRestartUsesAppliedMachineVersion(t *testing.T) {
 			Isolation:                config.DefaultIsolationMode,
 			ActiveMachine:            goalstates.NSpawnMachineKube2,
 			AppliedKubernetesVersion: "1.34.0",
+			NSpawnGPUInstanceType:    "flex-h100-80gb-8x",
 		},
 	}
 	cfg := &config.Config{
@@ -32,7 +33,9 @@ func TestRestartUsesAppliedMachineVersion(t *testing.T) {
 		resolve: func(_ context.Context, _ *slog.Logger, resolved *config.Config, machine string) (config.ResolvedMachineGoal, error) {
 			resolvedMachine = machine
 			resolvedVersion = resolved.Components.Kubernetes
-			return config.ResolvedMachineGoal{GoalState: &goalstates.MachineGoalState{}}, nil
+			return config.ResolvedMachineGoal{GoalState: &goalstates.MachineGoalState{NodeStart: &goalstates.NodeStart{
+				Kubelet: goalstates.Kubelet{NodeLabels: config.ToAgentConfig(resolved, machine).Kubelet.Labels},
+			}}}, nil
 		},
 	}
 
@@ -44,5 +47,8 @@ func TestRestartUsesAppliedMachineVersion(t *testing.T) {
 	}
 	if cfg.Components.Kubernetes != "1.35.0" {
 		t.Fatal("restart mutated the daemon's startup config")
+	}
+	if got := worker.restartInput.Node.GoalState.NodeStart.Kubelet.NodeLabels["node.kubernetes.io/instance-type"]; got != "flex-h100-80gb-8x" {
+		t.Fatalf("restart lost applied GPU instance type: %q", got)
 	}
 }

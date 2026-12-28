@@ -345,12 +345,11 @@ func (r *repaveReconciler) executeGoalState(ctx context.Context, goal aksmachine
 	}
 	next := nextAppliedState(active.State, goal, &activeMachine{Name: newMachine})
 	next.Isolation = cfg.Bootstrap.Isolation
-	if next.Isolation == isolation.ModeNone || next.Isolation == isolation.ModeContainer {
-		if resolved.AgentConfig == nil || previous.Config == nil {
-			return nil, fmt.Errorf("%s repave requires applied and target runtime configurations", next.Isolation)
-		}
-		next.NodeConfig = resolved.AgentConfig.DeepCopy()
+	if (next.Isolation == isolation.ModeNone || next.Isolation == isolation.ModeContainer) &&
+		(resolved.AgentConfig == nil || previous.Config == nil) {
+		return nil, fmt.Errorf("%s repave requires applied and target runtime configurations", next.Isolation)
 	}
+	PrepareWorkerConfig(ctx, r.log, next, resolved)
 
 	if err := r.runtime.PrepareUpgrade(r.log, input).Do(ctx); err != nil {
 		return nil, fmt.Errorf("prepare worker upgrade: %w", err)

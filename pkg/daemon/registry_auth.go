@@ -99,6 +99,7 @@ func registryAuthActive(ctx context.Context, cfg *config.Config, store stateStor
 	agentConfig := active.State.NodeConfig
 	if agentConfig == nil {
 		agentConfig = config.ToAgentConfig(cfg, active.Name)
+		active.State.restoreNSpawnInstanceType(agentConfig.Kubelet.Labels)
 	}
 
 	return &registryauth.Active{Name: active.Name, Config: agentConfig, Mode: mode}, nil

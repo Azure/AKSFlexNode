@@ -2,16 +2,55 @@ package daemon
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"log/slog"
 	"maps"
+	"os"
 	"slices"
 	"strings"
 
 	"github.com/Azure/AKSFlexNode/pkg/config"
+	"github.com/Azure/AKSFlexNode/pkg/internal/agentdeployment"
 	agentconfig "github.com/Azure/unbounded/pkg/agent/config"
 	"github.com/Azure/unbounded/pkg/agent/isolation"
+	corev1 "k8s.io/api/core/v1"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 )
+
+// PrepareWorkerConfig adds host-derived registration labels after Unbounded's
+// readiness checks and captures the runtime inputs for a later restart.
+func PrepareWorkerConfig(ctx context.Context, log *slog.Logger, state *State, resolved config.ResolvedMachineGoal) {
+	prepareWorkerConfig(ctx, log, state, resolved, agentdeployment.Containerized(), gpuProbe{
+		query:    queryNvidiaSMI,
+		readFile: os.ReadFile,
+		metadata: azureMetadataTransport,
+	})
+}
+
+func prepareWorkerConfig(ctx context.Context, log *slog.Logger, state *State, resolved config.ResolvedMachineGoal, containerized bool, probe gpuProbe) {
+	node := resolved.GoalState.NodeStart
+	sku, err := probe.instanceType(ctx, node, containerized)
+	if err != nil {
+		log.Warn("skipping GPU instance type", "error", err)
+	} else if sku != "" {
+		node.Kubelet.NodeLabels[corev1.LabelInstanceTypeStable] = sku
+		resolved.AgentConfig.Kubelet.Labels[corev1.LabelInstanceTypeStable] = sku
+		if state.Isolation == isolation.ModeNSpawn {
+			state.NSpawnGPUInstanceType = sku
+		}
+		log.Info("detected GPU instance type", "instanceType", sku)
+	}
+	if state.Isolation == isolation.ModeNone || state.Isolation == isolation.ModeContainer {
+		state.NodeConfig = resolved.AgentConfig.DeepCopy()
+	}
+}
+
+func (s *State) restoreNSpawnInstanceType(labels map[string]string) {
+	if _, configured := labels[corev1.LabelInstanceTypeStable]; !configured && s.NSpawnGPUInstanceType != "" {
+		labels[corev1.LabelInstanceTypeStable] = s.NSpawnGPUInstanceType
+	}
+}
 
 // ValidateAgentDeployment checks the worker and agent deployment combination.
 func ValidateAgentDeployment(mode isolation.Mode, containerized bool) error {
