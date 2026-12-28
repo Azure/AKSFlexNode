@@ -147,7 +147,7 @@ func Run(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 		return err
 	}
 	gate := newStartupGate()
-	machineOperations, err := machineOperationReconciler(machineOperationReconcilerOptions{
+	machineOperations, err := machineOperationReconciler(ctx, machineOperationReconcilerOptions{
 		Client:               mgr.GetClient(),
 		Reader:               mgr.GetAPIReader(),
 		Log:                  log,
