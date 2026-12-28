@@ -66,6 +66,7 @@ type machineOperationHandlers struct {
 // Both returned handlers are no-ops when handling is disabled or the API is absent.
 // TODO: Add a new machineOperationMode value when ARM-backed MachineOperations are supported.
 func machineOperationReconciler(
+	ctx context.Context,
 	opts machineOperationReconcilerOptions,
 	host daemon.HostRebooter,
 ) (machineOperationReconcilerResult, error) {
@@ -91,7 +92,7 @@ func machineOperationReconciler(
 		}, nil
 	}
 
-	present, err := hasMachineOperationAPI(opts.Client)
+	present, err := hasMachineOperationAPI(ctx, opts.Client)
 	if err != nil {
 		return machineOperationReconcilerResult{}, err
 	}
@@ -177,8 +178,8 @@ func machineOperationReconciler(
 	}, nil
 }
 
-func hasMachineOperationAPI(c client.Client) (bool, error) {
-	_, err := c.RESTMapper().RESTMapping(schema.GroupKind{
+func hasMachineOperationAPI(ctx context.Context, c client.Client) (bool, error) {
+	_, err := c.RESTMapper().RESTMappingWithContext(ctx, schema.GroupKind{
 		Group: machinav1alpha3.GroupVersion.Group,
 		Kind:  "MachineOperation",
 	}, machinav1alpha3.GroupVersion.Version)

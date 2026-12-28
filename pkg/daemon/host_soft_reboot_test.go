@@ -654,7 +654,7 @@ func TestHostSoftRebootConsumerWiring(t *testing.T) {
 					return nil
 				},
 			}
-			operations, err := machineOperationReconciler(machineOperationReconcilerOptions{
+			operations, err := machineOperationReconciler(t.Context(), machineOperationReconcilerOptions{
 				Client:         c,
 				Reader:         c,
 				Log:            log,
