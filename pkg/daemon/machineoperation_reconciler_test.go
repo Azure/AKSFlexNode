@@ -48,7 +48,7 @@ func TestHasMachineOperationAPI(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			got, err := hasMachineOperationAPI(fake.NewClientBuilder().WithRESTMapper(tt.mapper).Build())
+			got, err := hasMachineOperationAPI(fake.NewClientBuilder().WithRESTMapper(meta.ToRESTMapperWithContext(tt.mapper)).Build())
 			if tt.wantErr {
 				if err == nil {
 					t.Fatal("hasMachineOperationAPI error = nil, want error")
@@ -70,7 +70,7 @@ func TestMachineOperationReconcilerDisableModeSkipsDiscovery(t *testing.T) {
 
 	result, err := machineOperationReconciler(machineOperationReconcilerOptions{
 		Client: fake.NewClientBuilder().WithRESTMapper(
-			errorRESTMapper{err: errors.New("boom")},
+			meta.ToRESTMapperWithContext(errorRESTMapper{err: errors.New("boom")}),
 		).Build(),
 		Log:                  slog.Default(),
 		MachineOperationMode: machineOperationModeDisable,
@@ -194,7 +194,7 @@ func TestMachineOperationReconcilerEnabledRequiresNames(t *testing.T) {
 	}
 }
 
-func machineOperationRESTMapper() meta.RESTMapper {
+func machineOperationRESTMapper() *meta.DefaultRESTMapper {
 	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{machinav1alpha3.GroupVersion})
 	mapper.Add(schema.GroupVersionKind{
 		Group:   machinav1alpha3.GroupVersion.Group,
