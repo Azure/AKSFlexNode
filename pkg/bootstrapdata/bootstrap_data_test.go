@@ -282,8 +282,15 @@ func TestFetchRetriesTooManyRequests(t *testing.T) {
 
 	const responseBody = `{"azure":{"bootstrapToken":{"token":"abcdef.0123456789abcdef"}}}`
 	attempts := 0
-	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+	client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
 		attempts++
+		requestBody, err := io.ReadAll(request.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(requestBody) != "{}" || request.Header.Get("Content-Type") != "application/json" {
+			t.Errorf("attempt %d: body = %q, Content-Type = %q", attempts, requestBody, request.Header.Get("Content-Type"))
+		}
 		if attempts == 1 {
 			return &http.Response{
 				StatusCode: http.StatusTooManyRequests,
