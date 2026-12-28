@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
 	"strings"
 	"testing"
 
@@ -29,9 +30,12 @@ func TestRepaveReconcilerApplyGoalState(t *testing.T) {
 			AppliedSettingsVersion:   "41",
 			AppliedKubernetesVersion: "1.33.0",
 			ActiveMachine:            "kube1",
+			InstanceTypeInput:        config.NewInstanceTypeInput(nil, true),
+			NSpawnGPUInstanceType:    "previous",
 		},
 	}
 	repaves := newTestRepaveReconciler(t, machines, fakeClient(), operator)
+	repaves.cfg.Node.Labels = map[string]string{corev1.LabelInstanceTypeStable: "manual"}
 
 	if err := repaves.reconcileOnce(context.Background()); err != nil {
 		t.Fatalf("Reconcile: %v", err)
@@ -41,6 +45,10 @@ func TestRepaveReconcilerApplyGoalState(t *testing.T) {
 	}
 	if operator.state.AppliedSettingsVersion != "42" || operator.state.PreviousSettingsVersion != "41" || operator.state.ActiveMachine != "kube2" {
 		t.Fatalf("state = %#v", operator.state)
+	}
+	input := operator.state.InstanceTypeInput
+	if input == nil || input.Manual == nil || *input.Manual != "manual" || input.DetectionEnabled || operator.state.NSpawnGPUInstanceType != "" {
+		t.Fatalf("repave did not replace the previous detection with manual input: %+v", input)
 	}
 	if got := machines.status.ProvisioningState; got != aksmachine.ProvisioningStateSucceeded {
 		t.Fatalf("status = %s", got)
@@ -260,6 +268,8 @@ func (t testTask) Do(context.Context) error {
 	return nil
 }
 
-func fakeResolveMachine(context.Context, *slog.Logger, *config.Config, string) (config.ResolvedMachineGoal, error) {
-	return config.ResolvedMachineGoal{GoalState: &goalstates.MachineGoalState{}}, nil
+func fakeResolveMachine(_ context.Context, _ *slog.Logger, cfg *config.Config, slot string) (config.ResolvedMachineGoal, error) {
+	ac := config.ToAgentConfig(cfg, slot)
+	node := &goalstates.NodeStart{Kubelet: goalstates.Kubelet{NodeLabels: maps.Clone(ac.Kubelet.Labels)}}
+	return config.ResolvedMachineGoal{AgentConfig: ac, GoalState: &goalstates.MachineGoalState{NodeStart: node}}, nil
 }

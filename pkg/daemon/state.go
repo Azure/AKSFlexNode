@@ -31,6 +31,11 @@ type State struct {
 	Isolation  isolation.Mode           `json:"isolation,omitempty"`
 	NodeConfig *agentconfig.AgentConfig `json:"nodeConfig,omitempty"`
 
+	// Nil means an older worker with no record of the operator's input.
+	InstanceTypeInput *config.InstanceTypeInput `json:"instanceTypeInput,omitempty"`
+	// Nspawn rebuilds kubelet flags instead of persisting NodeConfig.
+	NSpawnGPUInstanceType string `json:"nspawnGPUInstanceType,omitempty"`
+
 	AppliedSettingsVersion    string `json:"appliedSettingsVersion,omitempty"`
 	AppliedKubernetesVersion  string `json:"appliedKubernetesVersion,omitempty"`
 	PreviousSettingsVersion   string `json:"previousSettingsVersion,omitempty"`

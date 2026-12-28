@@ -274,6 +274,7 @@ type ResolvedMachineGoal struct {
 	AgentConfig            *agentconfig.AgentConfig
 	GoalState              *goalstates.MachineGoalState
 	ContainerImageArchives *goalstates.ContainerImageArchiveStaging
+	DetectGPUInstanceType  bool
 }
 
 // ResolveMachineGoalState converts FlexNode config to the shared agent config
