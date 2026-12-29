@@ -196,11 +196,13 @@ current_before="$(sudo readlink -f "${current_link}")"
 last_good_before="$(sudo readlink -f "${last_good_link}")"
 unit_before="$(sudo sha256sum "${service}" | awk '{print $1}')"
 
-sudo "${candidate}" agent-upgrade --preflight | tee /tmp/direct-agent-upgrade-preflight.log
+# An unusable temp directory catches executable snapshot regressions without
+# changing host mounts or the service's environment.
+sudo env TMPDIR=/dev/null "${candidate}" agent-upgrade --preflight | tee /tmp/direct-agent-upgrade-preflight.log
 [[ "$(sudo readlink -f "${current_link}")" == "${current_before}" ]]
 [[ "$(sudo readlink -f "${last_good_link}")" == "${last_good_before}" ]]
 [[ "$(sudo sha256sum "${service}" | awk '{print $1}')" == "${unit_before}" ]]
-sudo "${candidate}" agent-upgrade | tee /tmp/direct-agent-upgrade.log
+sudo env TMPDIR=/dev/null "${candidate}" agent-upgrade | tee /tmp/direct-agent-upgrade.log
 current_after="$(sudo readlink -f "${current_link}")"
 [[ "${current_after}" != "${current_before}" ]]
 [[ "$(sudo readlink -f "${last_good_link}")" == "${current_before}" ]]
