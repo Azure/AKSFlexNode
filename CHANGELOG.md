@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - Fix Azure Arc managed identity discovery during bootstrap and ARM Machine registration for the containerized agent on Azure Container Linux.
+- Fix direct `agent-upgrade` on hosts with a `noexec` system temp filesystem by staging executable snapshots beside the installed binary slots and rejecting `noexec` destinations during activation preflight ([#507](https://github.com/Azure/AKSFlexNode/issues/507)).
 
 ## [0.6.0] - 2026-12-18
 

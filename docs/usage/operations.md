@@ -163,6 +163,24 @@ sudo /var/tmp/aks-flex-node-candidate agent-upgrade
 
 The candidate must be staged separately from the installed binary. Direct activation and `MachineOperation` activation share one host lock and refuse to overlap with a pending operation signal. Both paths verify the candidate, switch the same blue/green layout, and restore last-good on activation failure. If `aks-flex-node-agent.service` is active, direct activation restarts it, verifies the running executable, and synchronizes the active nspawn exec-credential binary. If the service is already inactive during reset/rejoin provisioning, activation preserves that stopped state; the subsequent bootstrap starts the service and worker.
 
+### Executable staging and `noexec` mounts
+
+The directly invoked candidate and the installed blue/green binaries must be on filesystems that allow execution, including when the host root is reached through a symlink. A `noexec` destination cannot run the agent; changing `TMPDIR` cannot fix that.
+
+Direct activation verifies a private snapshot of the candidate. The shared Unbounded fix for [#507](https://github.com/Azure/AKSFlexNode/issues/507) places that snapshot beside the blue/green slots, creates missing layout directories only during activation under the host lock, and rejects a `noexec` destination during non-mutating activation preflight. It retains candidate snapshot isolation and removes its private staging directory on success, failed verification, and rollback.
+
+Older Flex releases using an Unbounded dependency without this fix create the executable snapshot in the system temp directory. For those releases, if the system temp filesystem is mounted `noexec`, choose an existing private, writable directory on an executable filesystem and set `TMPDIR` for the activation invocation only. For the standard installed layout, for example:
+
+```bash
+sudo install -d -m 0750 /opt/unbounded/agent/lib/aks-flex-node
+sudo env TMPDIR=/opt/unbounded/agent/lib/aks-flex-node \
+  /var/tmp/aks-flex-node-candidate agent-upgrade
+```
+
+The candidate in this example must itself be executable from `/var/tmp`; stage it elsewhere if that filesystem is also `noexec`. Don't change the host's mount options or globally export `TMPDIR` as a workaround.
+
+Managed archive upgrades use a different path: the downloaded compressed archive is data and can reside on a writable `noexec` temp filesystem. Its executable member is staged beside the inactive slot, renamed into that slot, and verified there. That destination-local executable staging is unchanged.
+
 On Azure Container Linux, where support is experimental, see [Azure Container Linux](azure-container-linux.md) for what differs.
 
 ## Managed node restart and reset
