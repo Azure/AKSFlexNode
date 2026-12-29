@@ -12,6 +12,7 @@ This guide covers host inspection, current lifecycle operations, reset, and trou
 | Kubernetes settings repave | Azure Machine goal plus Kubernetes Node deletion | Provisions the alternate nspawn side and applies the changed settings version. Automatic nspawn rollback isn't implemented. |
 | Node restart | Unbounded `NodeReboot` MachineOperation | Restarts the nspawn or OCI worker, or the native kubelet and containerd services; the host OS boot ID stays unchanged. |
 | Host OS reboot | Unbounded `HostSoftReboot` MachineOperation | Requests a systemd reboot of the host OS; the restarted agent reports the result using the recorded host boot ID. |
+| [ACL A/B update](azure-container-linux.md#os-updates) | A trusted cluster orchestrator and the host's Trident service | Stages the inactive OS copy. The orchestrator drains the worker before finalize and checks commit and Node health after reboot. |
 | Agent upgrade | Unbounded `AgentUpgrade` MachineOperation or direct candidate activation | Uses blue-green host binaries and restores the last-known-good binary when activation fails. |
 | Agent reset | Unbounded `AgentReset` MachineOperation | Removes local node runtime, marks the operation complete, and stops the daemon. |
 | Local reset | `/opt/unbounded/agent/bin/aks-flex-node reset` or the uninstall script | Removes agent-managed host runtime. Cluster-side Node and Azure Machine cleanup are separate operations. |
@@ -240,6 +241,14 @@ trap - EXIT
 The uninstall script runs the local reset, removes the installed binary and agent-managed directories, and preserves externally managed Azure Arc software. It doesn't remove the Kubernetes Node, Azure Machine, Flex node pool, host VM, Azure identity, or role assignments.
 
 When the agent runs in containers on Azure Container Linux, there's no uninstall script, and `uninstall.sh` doesn't apply. Reset the node with an `AgentReset` MachineOperation or `sudo systemctl start aks-flex-node-reset.service`, and to remove the agent, reprovision the host without its Ignition config; see [Reset and rejoining](azure-container-linux.md#reset-and-rejoining).
+
+On opted-in ACL workers, new disruptive MachineOperations stay Pending while
+an OS request awaits a terminal response or post-reboot commit. The daemon
+rechecks every 30 seconds and fails a still-blocked request after 35 minutes
+with `ACLUpdateInProgress`. Resubmit after the OS update is complete. The
+orchestrator must also exclude overlapping maintenance before issuing a
+request, including between stage and finalize. Direct administrative actions
+and deleting a Node (which removes its annotations) require external sequencing.
 
 After local cleanup, remove or verify removal of the Kubernetes Node and Azure Machine through the controlling AKS workflow. For a standalone evaluation flow, remove the Node explicitly:
 

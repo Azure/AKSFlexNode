@@ -142,6 +142,7 @@ func Run(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 		NodeName:                 nodeName,
 		MachineReconcileInterval: time.Duration(cfg.Agent.MachineReconcileInterval),
 		Hub:                      hub,
+		ACL:                      newACLHost(cfg, log),
 	})
 	if err != nil {
 		return err

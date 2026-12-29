@@ -83,6 +83,7 @@ type repaveReconciler struct {
 	clearConfig phases.Task
 	nodeName    string
 	hub         hubMachineReconciler
+	acl         *aclHost
 	// machineEvents queues AKS-machine-driven reconciles so cached Node
 	// reads can detect state that existed before the daemon started and then keep
 	// polling for ARM-only machine transitions.
@@ -105,6 +106,7 @@ type repaveReconcilerOptions struct {
 	// Hub reconciles disconnect-tolerance intent from Machine reads. Optional so
 	// tests and callers without Hub support can omit it.
 	Hub hubMachineReconciler
+	ACL *aclHost
 	// MachineReconcileInterval is the steady-state fallback interval for
 	// re-reading the AKS machine resource. Kubernetes Node events wake the
 	// controller for node-side signals, but AKS machine changes happen in ARM and
@@ -163,6 +165,7 @@ func newRepaveReconciler(opts repaveReconcilerOptions) (*repaveReconciler, error
 		uninstall:                opts.Uninstall,
 		clearConfig:              opts.ClearConfig,
 		hub:                      opts.Hub,
+		acl:                      opts.ACL,
 		nodeName:                 opts.NodeName,
 		machineEvents:            make(chan event.TypedGenericEvent[struct{}], 1),
 		machineReconcileInterval: opts.MachineReconcileInterval,
@@ -209,16 +212,26 @@ func (r *repaveReconciler) reconcileOnce(ctx context.Context) error {
 		return err
 	}
 
-	machineSnap, err := r.machineSnapshot(ctx)
+	nodeSnap, err := r.nodeSnapshot(ctx)
 	if err != nil {
 		return err
 	}
-	nodeSnap, err := r.nodeSnapshot(ctx)
+	// The startup gate and lifecycle lock serialize these passes with worker
+	// changes. A transient ARM outage must not prevent local convergence.
+	if nodeSnap.node != nil && !hasDeletionSignal(nodeSnap.node.Spec.Taints) {
+		r.acl.reconcile(ctx, state, nodeSnap.node)
+	}
+	machineSnap, err := r.machineSnapshot(ctx)
 	if err != nil {
 		return err
 	}
 
 	decision := decide(machineSnap, nodeSnap, state)
+	if r.acl != nil && aclEligible(r.cfg) && nodeSnap.node != nil && aclBusy(nodeSnap.node.Annotations) {
+		// In particular, don't tear down credentials on a deletion taint
+		// or restart kubelet for a routing change while Trident uses them.
+		return nil
+	}
 	r.log.Info("daemon reconcile decision", "decision", decision.Kind, "reason", decision.Reason)
 
 	switch decision.Kind {
@@ -374,10 +387,14 @@ func (r *repaveReconciler) executeGoalState(ctx context.Context, goal aksmachine
 	tasks = append(tasks,
 		r.runtime.Start(r.log, input),
 		&saveStateTask{store: r.state, state: next},
-		r.runtime.Retire(r.log, input),
 	)
 	if err := phases.Serial(r.log, tasks...).Do(ctx); err != nil {
 		return nil, fmt.Errorf("apply machine goal state: %w", err)
+	}
+	// Switch Trident to the newly committed worker before retiring the old PKI.
+	r.acl.reconcile(ctx, next, nil)
+	if err := r.runtime.Retire(r.log, input).Do(ctx); err != nil {
+		return nil, fmt.Errorf("retire previous worker: %w", err)
 	}
 	return next, nil
 }

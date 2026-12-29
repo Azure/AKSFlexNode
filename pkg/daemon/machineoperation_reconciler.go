@@ -20,6 +20,7 @@ import (
 	machinav1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	"github.com/Azure/unbounded/pkg/agent/agentbinary"
 	"github.com/Azure/unbounded/pkg/agent/daemon"
+	"github.com/Azure/unbounded/pkg/agent/goalstates"
 	"github.com/Azure/unbounded/pkg/agent/isolation"
 	"github.com/Azure/unbounded/pkg/agent/phases"
 )
@@ -157,6 +158,11 @@ func machineOperationReconciler(
 		machinav1alpha3.OperationAgentUpgrade:   handlers.reconcileAgentUpgrade,
 		machinav1alpha3.OperationAgentReset:     handlers.reconcileAgentReset,
 		machinav1alpha3.OperationHostSoftReboot: handlers.reconcileHostSoftReboot,
+	}
+	if aclEligible(opts.Config) && goalstates.HostIsAzureContainerLinux() {
+		for kind, handler := range operationHandlers {
+			operationHandlers[kind] = guardACLUpdate(opts, handler)
+		}
 	}
 	reconciler, err := daemon.NewMachinaMachineOperationReconcilerWithReader(
 		opts.Client,

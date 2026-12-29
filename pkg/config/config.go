@@ -184,6 +184,10 @@ type AgentConfig struct {
 	// MachineOperationMode controls MachineOperation handling. Supported values:
 	// "auto" detects Machina CRs, "disable" uses a noop reconciler.
 	MachineOperationMode string `json:"machineOperationMode,omitempty"`
+
+	// EnableACLUpdates authorizes the host's Trident agent to act on Node
+	// annotations. Only the host owner can opt in, independently of rollout policy.
+	EnableACLUpdates bool `json:"enableACLUpdates,omitempty"`
 }
 
 // MachineClientConfig configures the machine resource backend.
