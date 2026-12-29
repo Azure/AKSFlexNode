@@ -600,6 +600,17 @@
       ]
     },
     {
+      "path": "hack/flexacllab/README.md",
+      "protectAnchors": false,
+      "anchors": [
+        "aks-and-hybrid",
+        "developing-the-agent",
+        "flexacllab",
+        "prerequisites",
+        "state-and-troubleshooting"
+      ]
+    },
+    {
       "path": "hack/qemu/README.md",
       "protectAnchors": true,
       "anchors": [

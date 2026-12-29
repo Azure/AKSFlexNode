@@ -12,6 +12,10 @@ build:
 	@echo "Building for current platform..."
 	@go build -ldflags "$(LDFLAGS)" -o aks-flex-node ./cmd/aks-flex-node
 
+.PHONY: flexacllab
+flexacllab:
+	@go build -o hack/bin/flexacllab ./hack/flexacllab
+
 .PHONY: build-controller
 build-controller:
 	@echo "Building AKS Flex controller for current platform..."
@@ -186,6 +190,7 @@ help:
 	@echo "Build Targets:"
 	@echo "  build              Build for current platform"
 	@echo "  build-controller   Build AKS Flex controller for current platform"
+	@echo "  flexacllab         Build the ACL development lab in hack/bin"
 	@echo "  build-linux-amd64  Build for Linux AMD64"
 	@echo "  build-linux-arm64  Build for Linux ARM64"
 	@echo "  build-all          Build for all supported platforms"
