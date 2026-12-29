@@ -176,7 +176,9 @@ host selects a rollout or initiates a fallback update.
 Pause new requests and finish any outstanding operation before disabling the
 setting, resetting locally, deleting the Node for a repave, downgrading the
 agent or transferring ownership. Restart the Flex agent after changing the
-setting. Disable and reset remove the Flex-managed files and disable Trident
+setting. If a stale request prevents cleanup, first verify the host is idle
+and no commit is pending, then have the writer remove its request annotation.
+Disable and reset remove the Flex-managed files and disable Trident
 only if Flex enabled it. Older Flex releases do not perform this cleanup.
 To transfer control, stop the previous writer and switch cluster policy and
 permissions together. No host change or Node replacement is needed.

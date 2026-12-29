@@ -16,6 +16,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 
+	"github.com/Azure/AKSFlexNode/pkg/aksmachine"
 	"github.com/Azure/AKSFlexNode/pkg/config"
 	"github.com/Azure/unbounded/api/machina/v1alpha3"
 	"github.com/Azure/unbounded/pkg/agent/aclupdate"
@@ -218,21 +219,80 @@ func TestACLDefersMachineOperation(t *testing.T) {
 				if runs != 0 || store.result.Reason != "ACLUpdateInProgress" || store.result.Phase != v1alpha3.OperationPhaseFailed {
 					t.Fatal("timed out operation did not fail closed")
 				}
-			} else if runs != 1 {
-				t.Fatal("did not resume")
+			} else {
+				if runs != 1 {
+					t.Fatal("did not resume")
+				}
+				latest := getSoftOperation(t, c, obj.Name)
+				if meta.FindStatusCondition(latest.Status.Conditions, "Completed") != nil || latest.Status.Message != "" {
+					t.Fatal("resumed operation kept an old ACL wait")
+				}
 			}
 		})
 	}
 }
 
-func TestACLDefersDeletion(t *testing.T) {
+func TestACLConfirmedDeletion(t *testing.T) {
 	t.Parallel()
-	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node1", Annotations: map[string]string{aclPrefix + "/update-request": "pending"}}, Spec: corev1.NodeSpec{Taints: []corev1.Taint{deletionTaint()}}}
-	worker := &fakeWorkerRuntime{state: &State{ActiveMachine: "kube1"}}
-	r := newTestRepaveReconciler(t, &fakeMachineClient{notFound: true}, fakeClient(node), worker)
-	r.cfg = aclTestConfig()
-	r.acl = &aclHost{cfg: r.cfg}
-	if err := r.reconcileOnce(t.Context()); err != nil || worker.reset {
-		t.Fatalf("deletion during maintenance: reset=%v err=%v", worker.reset, err)
+	const finalize = `{"schemaVersion":"1.0","nodeUpdateId":"one","operationId":"two","operation":"finalize"}`
+	for _, tc := range []struct {
+		name, request               string
+		tainted, missing, wantReset bool
+	}{
+		{"awaiting commit", finalize, true, true, true},
+		{"unparseable request", "{", true, true, true},
+		{"taint alone", finalize, true, false, false},
+		{"missing Machine alone", finalize, false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node1", Annotations: map[string]string{
+				aclPrefix + "/update-request": tc.request,
+				aclPrefix + "/update-status":  `{"schemaVersion":"1.0","nodeUpdateId":"one","operationId":"two","operation":"finalize","code":"Success"}`,
+			}}}
+			if tc.tainted {
+				node.Spec.Taints = []corev1.Taint{deletionTaint()}
+			}
+			worker := &fakeWorkerRuntime{state: &State{ActiveMachine: "kube1"}}
+			machines := &fakeMachineClient{notFound: tc.missing, machine: &aksmachine.Machine{Goal: aksmachine.GoalState{KubernetesVersion: "1.36.2", SettingsVersion: "1"}}}
+			r := newTestRepaveReconciler(t, machines, fakeClient(node), worker)
+			r.cfg = aclTestConfig()
+			r.acl = &aclHost{cfg: r.cfg}
+			if err := r.reconcileOnce(t.Context()); err != nil || worker.reset != tc.wantReset || worker.stopped != tc.wantReset || (worker.state == nil) != tc.wantReset {
+				t.Fatalf("reset=%v stopped=%v err=%v", worker.reset, worker.stopped, err)
+			}
+		})
+	}
+}
+
+func TestACLStatusCompatibility(t *testing.T) {
+	t.Parallel()
+	req := aclStep{ID: "two", Update: "one"}
+	for _, tc := range []struct {
+		schema   string
+		accepted bool
+	}{{"1.0", true}, {"1.12", true}, {"1.", false}, {"1.a", false}, {"2.0", false}} {
+		t.Run(tc.schema, func(t *testing.T) {
+			t.Parallel()
+			_, ok := req.terminal(`{"schemaVersion":"`+tc.schema+`","nodeUpdateId":"one","operationId":"two","operation":"stage","code":"Success","extra":true}`, "stage")
+			if ok != tc.accepted {
+				t.Fatalf("accepted=%v", ok)
+			}
+		})
+	}
+}
+
+func TestACLAbsentNodeDoesNotBlockOperation(t *testing.T) {
+	t.Parallel()
+	obj := softOperation("reboot")
+	c := softClient(obj)
+	run := false
+	guard := guardACLUpdate(machineOperationReconcilerOptions{NodeName: "deleted", AKSMachineName: obj.Spec.MachineRef, Client: c, Reader: c}, func(context.Context, daemon.MachineOperationStore[int64], daemon.MachineOperation) (ctrl.Result, error) {
+		run = true
+		return ctrl.Result{}, nil
+	})
+	_, err := guard(t.Context(), &fakeMachineOperationStore{}, daemon.MachineOperation{Name: obj.Name, Kind: obj.Spec.OperationKind})
+	if err != nil || !run {
+		t.Fatalf("ran=%t, err=%v", run, err)
 	}
 }

@@ -2,8 +2,8 @@ package daemon
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/Azure/AKSFlexNode/pkg/internal/agentruntime"
 	"github.com/Azure/AKSFlexNode/pkg/yurthub"
@@ -25,12 +25,10 @@ func hubWorker(scope string, worker agentruntime.WorkerContext) yurthub.Worker {
 // ResetWorker discovers ownership at execution time, after CLI daemon shutdown.
 func ResetWorker(log *slog.Logger, worker agentruntime.Runtime, hostHub phases.Task) phases.Task {
 	return hostnode.Func("reset-worker", func(ctx context.Context) error {
-		// All reset paths converge here. Detach Trident before destroying
-		// the worker PKI; preserve ownership markers on failure for retry.
+		// Detach Trident before destroying the worker PKI. A broken optional
+		// unit must not prevent decommissioning the worker.
 		if goalstates.HostIsAzureContainerLinux() {
-			if err := aclConfig(false).Remove(ctx, log); err != nil {
-				return fmt.Errorf("remove Flex Trident configuration: %w", err)
-			}
+			removeACLConfig(ctx, log, aclConfig(false).Remove)
 		}
 		plan := worker.PlanReset(log)
 
@@ -42,4 +40,12 @@ func ResetWorker(log *slog.Logger, worker agentruntime.Runtime, hostHub phases.T
 
 		return phases.Serial(log, tasks...).Do(ctx)
 	})
+}
+
+func removeACLConfig(ctx context.Context, log *slog.Logger, remove func(context.Context, *slog.Logger) error) {
+	cleanup, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	if err := remove(cleanup, log); err != nil {
+		log.Warn("Failed to remove Flex Trident configuration; continuing worker reset", "error", err)
+	}
 }

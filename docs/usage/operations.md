@@ -250,6 +250,14 @@ orchestrator must also exclude overlapping maintenance before issuing a
 request, including between stage and finalize. Direct administrative actions
 and deleting a Node (which removes its annotations) require external sequencing.
 
+**ARM Machine deletion takes precedence over OS maintenance.** Once the Node
+has the `kubernetes.azure.com/flex-node-deleting=true:NoSchedule` taint and
+the Machine lookup confirms it is gone, the daemon resets the worker without
+waiting for Trident. A failed Trident cleanup is logged and does not block
+detachment. Neither signal alone authorizes reset. This removes the managed
+worker, not the customer-owned host or VM. An already armed OS reboot may
+still occur and the update may no longer report its outcome to Kubernetes.
+
 After local cleanup, remove or verify removal of the Kubernetes Node and Azure Machine through the controlling AKS workflow. For a standalone evaluation flow, remove the Node explicitly:
 
 ```bash

@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -84,7 +86,11 @@ type aclHost struct {
 }
 
 func newACLHost(cfg *config.Config, log *slog.Logger) *aclHost {
-	if !goalstates.HostIsAzureContainerLinux() {
+	isACL := goalstates.HostIsAzureContainerLinux()
+	if cfg.Agent.EnableACLUpdates && (!isACL || !aclEligible(cfg)) {
+		log.Warn("ACL updates require an Azure Container Linux host and an nspawn worker using kubelet TLS bootstrap")
+	}
+	if !isACL {
 		return nil
 	}
 	return &aclHost{cfg: cfg, log: log, apply: aclupdate.Reconcile, root: func(slot string) isolation.NodeRoot { return nspawn.Root(slot) }}
@@ -134,9 +140,12 @@ type aclStep struct {
 	Code      string `json:"code"`
 }
 
+// The request contract is 1.0. Statuses can gain fields within major version 1.
+var aclStatusVersion = regexp.MustCompile(`^1\.[0-9]+$`)
+
 func (request aclStep) terminal(raw, operation string) (string, bool) {
 	var status aclStep
-	if json.Unmarshal([]byte(raw), &status) != nil || status.Schema != "1.0" || status.ID != request.ID || status.Update != request.Update || status.Operation != operation {
+	if json.Unmarshal([]byte(raw), &status) != nil || !aclStatusVersion.MatchString(status.Schema) || status.ID != request.ID || status.Update != request.Update || status.Operation != operation {
 		return "", false
 	}
 	switch status.Code {
@@ -183,11 +192,8 @@ func aclBusy(annotations map[string]string) bool {
 func guardACLUpdate(opts machineOperationReconcilerOptions, run daemon.MachineOperationHandler[int64]) daemon.MachineOperationHandler[int64] {
 	return func(ctx context.Context, store daemon.MachineOperationStore[int64], op daemon.MachineOperation) (ctrl.Result, error) {
 		var node corev1.Node
-		if err := opts.Reader.Get(ctx, client.ObjectKey{Name: opts.NodeName}, &node); err != nil {
+		if err := opts.Reader.Get(ctx, client.ObjectKey{Name: opts.NodeName}, &node); err != nil && !apierrors.IsNotFound(err) {
 			return ctrl.Result{}, fmt.Errorf("check ACL maintenance: %w", err)
-		}
-		if !aclBusy(node.Annotations) {
-			return run(ctx, store, op)
 		}
 		var current v1alpha3.MachineOperation
 		if err := opts.Reader.Get(ctx, client.ObjectKey{Name: op.Name}, &current); err != nil {
@@ -196,11 +202,25 @@ func guardACLUpdate(opts machineOperationReconcilerOptions, run daemon.MachineOp
 		if current.Status.IsTerminal() || current.IsHeld() || current.Spec.MachineRef != opts.AKSMachineName || current.Spec.OperationKind != op.Kind {
 			return ctrl.Result{}, nil
 		}
-		if current.Status.Phase == v1alpha3.OperationPhaseInProgress {
-			return ctrl.Result{RequeueAfter: aclRetry}, nil
-		}
 		const message = "waiting for the active Azure Container Linux update to finish"
 		waiting := meta.FindStatusCondition(current.Status.Conditions, "Completed")
+		if !aclBusy(node.Annotations) {
+			// The handler can itself requeue while still Pending. A subsequent
+			// OS update must not inherit this wait's deadline.
+			if waiting != nil && waiting.Reason == aclWaiting {
+				meta.RemoveStatusCondition(&current.Status.Conditions, "Completed")
+				if current.Status.Message == message {
+					current.Status.Message = ""
+				}
+				if err := opts.Client.Status().Update(ctx, &current); err != nil {
+					return ctrl.Result{}, fmt.Errorf("clear ACL maintenance wait: %w", err)
+				}
+			}
+			return run(ctx, store, op)
+		}
+		if current.Status.Phase == v1alpha3.OperationPhaseInProgress {
+			return ctrl.Result{}, nil
+		}
 		if waiting == nil || waiting.Reason != aclWaiting {
 			meta.RemoveStatusCondition(&current.Status.Conditions, "Completed")
 			meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{Type: "Completed", Status: metav1.ConditionFalse, Reason: aclWaiting, Message: message, ObservedGeneration: current.Generation})

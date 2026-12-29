@@ -227,11 +227,6 @@ func (r *repaveReconciler) reconcileOnce(ctx context.Context) error {
 	}
 
 	decision := decide(machineSnap, nodeSnap, state)
-	if r.acl != nil && aclEligible(r.cfg) && nodeSnap.node != nil && aclBusy(nodeSnap.node.Annotations) {
-		// In particular, don't tear down credentials on a deletion taint
-		// or restart kubelet for a routing change while Trident uses them.
-		return nil
-	}
 	r.log.Info("daemon reconcile decision", "decision", decision.Kind, "reason", decision.Reason)
 
 	switch decision.Kind {
@@ -249,6 +244,8 @@ func (r *repaveReconciler) reconcileOnce(ctx context.Context) error {
 	case decisionApplyGoalState:
 		return r.applyGoalState(ctx, state, decision.Goal)
 	case decisionResetDelete:
+		// The deletion taint plus confirmed Machine absence is final. An
+		// outstanding OS request must not keep a decommissioned worker alive.
 		return r.resetDelete(ctx)
 	default:
 		return fmt.Errorf("unsupported daemon decision %q", decision.Kind)
@@ -261,6 +258,10 @@ func (r *repaveReconciler) reconcileOnce(ctx context.Context) error {
 // reconciler paces its own retries and the journal keeps progress.
 func (r *repaveReconciler) reconcileHub(ctx context.Context, machineSnap machineSnapshot, nodeSnap nodeSnapshot, state *State) {
 	if r.hub == nil || nodeSnap.node == nil || machineSnap.machine == nil {
+		return
+	}
+	if r.acl != nil && aclEligible(r.cfg) && aclBusy(nodeSnap.node.Annotations) {
+		// Routing changes can restart kubelet while Trident uses its identity.
 		return
 	}
 	var worker yurthub.Worker
