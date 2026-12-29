@@ -102,8 +102,9 @@ temporary loopback HTTPS server. Only the disposable VM trusts its test
 certificate. The server checks the running version, `com.azure.acl.updates.aks`
 and `pin-<targetVersion>`. The harness uses the `acl.azure.com` request and
 status format, verifies stage before drain, and waits for the matching
-post-reboot commit. It checks the boot ID, `IMAGE_VERSION`, `/usr` verity
-hash, Node UID, active slot, agent artifact and Ready state before uncordon,
+post-reboot commit. It checks that Trident switched A/B volumes, reports
+`provisioned` and has no last error. It also checks the boot ID, `IMAGE_VERSION`,
+`/usr` verity hash, Node UID, nspawn slot, agent artifact and Ready state before uncordon,
 then runs a new workload and reads its logs.
 
 - `--handoff` first requests a stage on an empty track and requires a real

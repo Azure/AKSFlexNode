@@ -284,7 +284,13 @@ func (l *lab) sshArgs(t string) []string {
 		host, port = l.AzureIP, 22
 	}
 	knownHosts := strconv.Quote(strings.ReplaceAll(l.file("ssh/known_hosts"), "%", "%%"))
-	return []string{"ssh", "-F", "/dev/null", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+	connect := "ConnectTimeout=10"
+	// On a busy KVM host the SSH banner can take longer than ten seconds
+	// during disk servicing. Don't lose a successful stage to that delay.
+	if l.Environment == "local" && (l.ACLUpdates || l.cosi != "") {
+		connect = "ConnectTimeout=45"
+	}
+	return []string{"ssh", "-F", "/dev/null", "-o", "BatchMode=yes", "-o", connect,
 		"-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=accept-new",
 		"-o", "UserKnownHostsFile=" + knownHosts, "-i", l.file("ssh/key"),
 		"-p", strconv.Itoa(port), "core@" + host}

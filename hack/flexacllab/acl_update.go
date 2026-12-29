@@ -7,15 +7,19 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/Masterminds/semver/v3"
 	guuid "github.com/google/uuid"
 	"github.com/tidwall/gjson"
+	"k8s.io/apimachinery/pkg/util/wait"
 )
 
 const requestKey = "acl.azure.com/update-request"
+
+var statusSchema = regexp.MustCompile(`^1\.[0-9]+$`)
 
 type updateRequest struct {
 	Schema    string `json:"schemaVersion"`
@@ -35,7 +39,7 @@ func (r updateRequest) status(raw, phase string) string {
 		ID              string `json:"operationId"`
 		Operation, Code string
 	}
-	if json.Unmarshal([]byte(raw), &s) != nil || s.Schema != "1.0" || s.Update != r.Update || s.ID != r.ID || s.Operation != phase {
+	if json.Unmarshal([]byte(raw), &s) != nil || !statusSchema.MatchString(s.Schema) || s.Update != r.Update || s.ID != r.ID || s.Operation != phase {
 		return ""
 	}
 	return s.Code
@@ -44,6 +48,15 @@ func (r updateRequest) status(raw, phase string) string {
 type bootIdentity struct{ version, hash, boot, uid, slot string }
 
 func (l *lab) bootIdentity() (bootIdentity, error) {
+	var b bootIdentity
+	err := l.wait(3*time.Minute, func() error { var err error; b, err = l.readBootIdentity(); return err })
+	if err != nil {
+		return b, fmt.Errorf("read host and worker identity: %w", err)
+	}
+	return b, nil
+}
+
+func (l *lab) readBootIdentity() (bootIdentity, error) {
 	var b bootIdentity
 	raw, err := l.remote("local", `. /etc/os-release; echo "$IMAGE_VERSION"; tr ' ' '\n' </proc/cmdline | sed -n 's/^usrhash=//p'; cat /proc/sys/kernel/random/boot_id`)
 	if err != nil {
@@ -64,37 +77,75 @@ func (l *lab) bootIdentity() (bootIdentity, error) {
 	return b, err
 }
 
+// A freshly provisioned gallery disk may not have a Trident datastore yet.
+// After the first stage it must report the active A/B volume. Never return
+// the rest of the host status (including the last error or image URL).
+func (l *lab) tridentVolume(want string) (string, error) {
+	var volume string
+	err := l.wait(3*time.Minute, func() error {
+		out, err := l.remote("local", `sudo -n trident get status 2>/dev/null | awk '
+/^servicingState: / {state=$2}
+/^abActiveVolume: / {volume=$2}
+/^lastError:/ && $2!="null" {failed=1}
+END {if (failed || !state || !volume) exit 1; print state,volume}'`)
+		if err != nil {
+			return fmt.Errorf("check Trident servicing state, A/B volume and lastError: %w", err)
+		}
+		state, v, ok := strings.Cut(out, " ")
+		if !ok || state != want || !safeName.MatchString(v) || v == "null" {
+			return fmt.Errorf("expected Trident state %s with an active volume", want)
+		}
+		volume = v
+		return nil
+	})
+	return volume, err
+}
+
 // Only the lab writes requests. Use a resourceVersion precondition on every
 // transition so a race cannot overwrite an unrelated request or a new Node.
 func (l *lab) writeUpdate(uid, previous, next, writer string) error {
-	raw, err := l.kubectl("get", "node", l.node("local"), "-ojson")
-	if err != nil {
-		return err
-	}
-	if gjson.Get(raw, "metadata.uid").String() != uid {
-		return errors.New("worker Node was replaced")
-	}
-	annotations := gjson.Get(raw, "metadata.annotations").Map()
-	if previous == "" && gjson.Get(raw, "spec.unschedulable").Bool() {
-		return errors.New("refusing to start an update on a cordoned worker")
-	}
-	if current, present := annotations[requestKey]; present != (previous != "") || current.String() != previous {
-		return errors.New("unexpected update request; inspect the Node before retrying")
-	}
 	var value any
 	if next != "" {
 		value = next
 	}
-	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"resourceVersion": gjson.Get(raw, "metadata.resourceVersion").String(), "annotations": map[string]any{requestKey: value}}})
-	if err != nil {
-		return err
-	}
-	args := []string{"patch", "node", l.node("local"), "--type=merge", "--patch-file=/dev/stdin"}
+	args := []string{"patch", "node", l.node("local"), "--type=merge", "--patch-file=/dev/stdin", "--request-timeout=10s"}
 	if writer != "" {
 		args = append(args, "--as="+writer)
 	}
-	_, err = l.kubeInput(string(patch), args...)
-	return err
+	var lastErr error
+	attempted := false
+	for range 5 {
+		raw, err := l.kubectl("get", "node", l.node("local"), "-ojson", "--request-timeout=10s")
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		rv := gjson.Get(raw, "metadata.resourceVersion").String()
+		if uid == "" || gjson.Get(raw, "metadata.uid").String() != uid || rv == "" {
+			return errors.New("worker Node changed or missing metadata")
+		}
+		current, present := gjson.Get(raw, "metadata.annotations").Map()[requestKey]
+		// A lost patch response must not cause a second transition. Never
+		// adopt a pre-existing request on the first read.
+		if attempted && present == (next != "") && current.String() == next {
+			return nil
+		}
+		if previous == "" && gjson.Get(raw, "spec.unschedulable").Bool() {
+			return errors.New("refusing to start an update on a cordoned worker")
+		}
+		if present != (previous != "") || current.String() != previous {
+			return errors.New("unexpected update request; inspect the Node before retrying")
+		}
+		patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"resourceVersion": rv, "annotations": map[string]any{requestKey: value}}})
+		if err != nil {
+			return err
+		}
+		attempted = true
+		if _, lastErr = l.kubeInput(string(patch), args...); lastErr == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("patch update request: %w", lastErr)
 }
 
 func (l *lab) awaitUpdate(uid string, r updateRequest, phase, want string) error {
@@ -102,43 +153,48 @@ func (l *lab) awaitUpdate(uid string, r updateRequest, phase, want string) error
 	if phase == "commit" {
 		key = "acl.azure.com/update-commit-status"
 	}
-	ctx, cancel := context.WithTimeout(l.ctx, 25*time.Minute)
-	defer cancel()
-	for {
-		raw, err := l.kubectl("get", "node", l.node("local"), "-ojson", "--request-timeout=10s")
+	data, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	var lastErr error
+	err = wait.PollUntilContextTimeout(l.ctx, 5*time.Second, 25*time.Minute, true, func(ctx context.Context) (bool, error) {
+		probe := *l
+		probe.ctx = ctx
+		raw, err := probe.kubectl("get", "node", l.node("local"), "-ojson", "--request-timeout=10s")
+		lastErr = err
 		if err != nil {
-			return err
+			return false, nil
 		}
 		if gjson.Get(raw, "metadata.uid").String() != uid {
-			return errors.New("worker Node replaced during OS update")
+			return false, errors.New("worker Node replaced during OS update")
 		}
 		annotations := gjson.Get(raw, "metadata.annotations").Map()
-		data, err := json.Marshal(r)
-		if err != nil || annotations[requestKey].String() != string(data) {
-			return errors.New("update request changed while waiting for Trident")
+		if annotations[requestKey].String() != string(data) {
+			return false, errors.New("update request changed while waiting for Trident")
 		}
 		code := r.status(annotations[key].String(), phase)
 		if phase == "finalize" || phase == "rollback" {
 			if r.status(annotations["acl.azure.com/update-commit-status"].String(), "commit") != "" {
-				return nil
+				return true, nil
 			}
 		}
 		switch code {
 		case want:
-			return nil
+			return true, nil
 		case "", "InProgress":
+			return false, nil
 		default:
 			if !safeName.MatchString(code) {
 				code = "unrecognized status"
 			}
-			return fmt.Errorf("unexpected Trident %s result %s; inspect the guest journal", phase, code)
+			return false, fmt.Errorf("unexpected Trident %s result %s; inspect the guest journal", phase, code)
 		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("await Trident %s: %w", phase, ctx.Err())
-		case <-time.After(5 * time.Second):
-		}
+	})
+	if err != nil {
+		return fmt.Errorf("await Trident %s: %w", phase, errors.Join(err, lastErr))
 	}
+	return nil
 }
 
 func (l *lab) checkTrident() error {
@@ -203,7 +259,7 @@ func (l *lab) testACLUpdate() (result error) {
 		return err
 	}
 	defer func() { result = errors.Join(result, stop()) }()
-	req := updateRequest{Schema: "1.0", Update: guuid.NewString(), ID: guuid.NewString(), Operation: "stage", Server: server.url + "/v1/update/", App: updateApp, Version: img.version, Track: "pin-" + img.version}
+	req := updateRequest{Schema: "1.0", Update: guuid.NewString(), ID: guuid.NewString(), Operation: "stage", Server: server.url + "/v1/update", App: updateApp, Version: img.version, Track: "pin-" + img.version}
 	var previous, writer string
 	if l.handoff {
 		role := "flex-update-" + randomID(6)
@@ -235,13 +291,21 @@ func (l *lab) testACLUpdate() (result error) {
 		return errors.New("stage did not fetch the pinned COSI from the lab server")
 	}
 	staged, err := l.bootIdentity()
-	if err != nil || staged != before {
+	if err != nil {
+		return err
+	}
+	if staged != before {
 		return errors.New("stage changed the running worker")
 	}
+	volume, err := l.tridentVolume("ab-update-staged")
+	if err != nil {
+		return err
+	}
+	originalVolume := volume
 	req.Operation = "finalize"
 	req.ID = guuid.NewString()
 	for {
-		if _, err = l.kubectl("drain", l.node("local"), "--ignore-daemonsets", "--timeout=5m"); err != nil {
+		if _, err = l.kubectl("drain", l.node("local"), "--ignore-daemonsets", "--delete-emptydir-data", "--timeout=5m"); err != nil {
 			return fmt.Errorf("drain local worker: %w", err)
 		}
 		if err = l.step(req.Operation, issue); err != nil {
@@ -270,6 +334,15 @@ func (l *lab) testACLUpdate() (result error) {
 		if current.version != version || current.hash != hash {
 			return errors.New("booted IMAGE_VERSION or /usr verity hash does not match the expected image")
 		}
+		active, err := l.tridentVolume("provisioned")
+		if err != nil {
+			return err
+		}
+		if active == volume || (req.Operation == "rollback" && active != originalVolume) {
+			return errors.New("unexpected active A/B volume after commit")
+		}
+		volume = active
+		l.row("Verified boot", version+" · "+active)
 		if err = l.checkTrident(); err != nil {
 			return err
 		}
@@ -295,7 +368,16 @@ func (l *lab) handoffWriters(role string, before bootIdentity, req updateRequest
 	first := role + "-first"
 	bind := func(user string) error {
 		_, err := l.kubectl("create", "clusterrolebinding", role, "--clusterrole="+role, "--user="+user)
-		return err
+		if err != nil {
+			return err
+		}
+		return l.wait(time.Minute, func() error {
+			out, err := l.kubectl("auth", "can-i", "patch", "node/"+l.node("local"), "--as="+user)
+			if err != nil || out != "yes" {
+				return errors.New("waiting for writer patch permission")
+			}
+			return nil
+		})
 	}
 	if err := bind(first); err != nil {
 		return err
@@ -322,14 +404,18 @@ func (l *lab) handoffWriters(role string, before bootIdentity, req updateRequest
 	}
 	if err = l.wait(time.Minute, func() error {
 		out, err := l.kubectl("auth", "can-i", "patch", "node/"+l.node("local"), "--as="+first)
-		if err == nil || out != "no" {
+		if err == nil || (out != "no" && !strings.HasPrefix(out, "no - ")) {
 			return errors.New("cannot confirm the previous writer lost patch permission")
 		}
 		return nil
 	}); err != nil {
 		return err
 	}
-	if after, err := l.bootIdentity(); err != nil || after != before {
+	after, err := l.bootIdentity()
+	if err != nil {
+		return err
+	}
+	if after != before {
 		return errors.New("failed stage changed the running worker")
 	}
 	return bind(role + "-second")

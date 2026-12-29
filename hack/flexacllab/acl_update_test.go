@@ -3,6 +3,7 @@ package main
 import (
 	"archive/tar"
 	"crypto/sha512"
+	"errors"
 	"fmt"
 	"io"
 	"net/http/httptest"
@@ -128,12 +129,59 @@ func TestUpdateOwnership(t *testing.T) {
 func TestCommitCorrelation(t *testing.T) {
 	t.Parallel()
 	const commit = `{"schemaVersion":"1.0","nodeUpdateId":"update","operationId":"step","operation":"commit","code":"Success"}`
-	for _, tc := range []struct{ name, from, to, want string }{{"matching", "", "", "Success"}, {"other step", "step", "previous", ""}, {"other update", `"update"`, `"previous"`, ""}, {"pre-reboot", "commit", "finalize", ""}, {"boot failed", "Success", "TargetBootFailed", "TargetBootFailed"}} {
+	for _, tc := range []struct{ name, from, to, want string }{
+		{"matching", "", "", "Success"},
+		{"new minor", "1.0", "1.12", "Success"},
+		{"new major", "1.0", "2.0", ""},
+		{"other step", "step", "previous", ""},
+		{"other update", `"update"`, `"previous"`, ""},
+		{"pre-reboot", "commit", "finalize", ""},
+		{"boot failed", "Success", "TargetBootFailed", "TargetBootFailed"},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			r := updateRequest{Update: "update", ID: "step"}
 			if got := r.status(strings.Replace(commit, tc.from, tc.to, 1), "commit"); got != tc.want {
 				t.Fatalf("got %q", got)
+			}
+		})
+	}
+}
+
+func TestUpdateRetry(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, after string
+		patches     int
+		ok          bool
+	}{
+		{"status changed", "stage", 2, true},
+		{"lost response", "finalize", 1, true},
+		{"writer changed", "other", 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			l := newTestLab(t)
+			request := "stage"
+			patches := 0
+			l.execute = func(c *exec.Cmd) ([]byte, error) {
+				if c.Args[1] == "get" {
+					return []byte(fmt.Sprintf(`{"metadata":{"uid":"node","resourceVersion":"%d","annotations":{"acl.azure.com/update-request":"%s"}}}`, 10+patches, request)), nil
+				}
+				body, err := io.ReadAll(c.Stdin)
+				if err != nil || !strings.Contains(string(body), fmt.Sprintf(`"resourceVersion":"%d"`, 10+patches)) {
+					t.Fatal("patch didn't use the latest resource version")
+				}
+				patches++
+				if patches == 1 {
+					request = tc.after
+					return nil, errors.New("conflict or lost connection")
+				}
+				return nil, nil
+			}
+			err := l.writeUpdate("node", "stage", "finalize", "")
+			if (err == nil) != tc.ok || patches != tc.patches {
+				t.Fatalf("patches=%d err=%v", patches, err)
 			}
 		})
 	}

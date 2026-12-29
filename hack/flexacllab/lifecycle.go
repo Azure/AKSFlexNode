@@ -79,6 +79,16 @@ func (l *lab) lifecycle(requested []string) error {
 	if err = l.lifecycleLab(); err != nil {
 		return fmt.Errorf("lifecycle prerequisites: %w; after an interrupted upgrade, use upgrade local with the original source", err)
 	}
+	// An owner may opt in after upgrading an older installation. Preserve the
+	// live setting across a reset and rejoin, even on labs predating the flag.
+	optedIn, err := l.remote("local", `sudo -n jq -r '.agent.enableACLUpdates // false' /etc/aks-flex-node/config.json`)
+	if err != nil || (optedIn != "true" && optedIn != "false") {
+		return errors.New("cannot read ACL update opt-in before lifecycle test")
+	}
+	if l.ACLUpdates && optedIn != "true" {
+		return errors.New("lab opted in but installed configuration did not enable ACL updates")
+	}
+	l.ACLUpdates = optedIn == "true"
 	ref, err := l.localImage()
 	if err != nil {
 		return err

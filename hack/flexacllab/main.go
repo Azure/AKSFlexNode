@@ -84,6 +84,9 @@ func (l *lab) validate() error {
 	if l.Environment == "azure" && l.Image != "" {
 		return errors.New("--image supplies a local QEMU disk only")
 	}
+	if l.ACLUpdates && l.Environment != "local" {
+		return errors.New("--acl-updates requires a local kind lab")
+	}
 	if !safeName.MatchString(l.Gallery) || !safeName.MatchString(l.Location) || !regexp.MustCompile(`^\d+\.\d+\.\d+$`).MatchString(l.Build) {
 		return errors.New("expected a gallery name, region and explicit numeric ACL version")
 	}
@@ -146,7 +149,7 @@ func command() *cobra.Command {
 		c := &cobra.Command{Use: spec.use, Short: spec.help, Args: cobra.NoArgs}
 		if c.Name() == "test" {
 			c.Args = cobra.MinimumNArgs(1)
-			c.Long = "Run smoke [all|local|azure], lifecycle [GROUP...] or acl-update [--cosi FILE --target-version VERSION] on a disposable local worker.\nLifecycle groups (in execution order): " + strings.Join(lifecycleGroups, ", ")
+			c.Long = "Run smoke [all|local|azure], lifecycle [GROUP...] or acl-update [--cosi FILE --target-version VERSION [--handoff] [--rollback]] on a disposable local worker.\nLifecycle groups (in execution order): " + strings.Join(lifecycleGroups, ", ")
 			c.Flags().StringVar(&l.cosi, "cosi", "", "local KVM COSI for a real A/B update")
 			c.Flags().StringVar(&l.targetVersion, "target-version", "", "exact target IMAGE_VERSION")
 			c.Flags().BoolVar(&l.rollback, "rollback", false, "roll back after a successful A/B update")
@@ -392,6 +395,9 @@ func (l *lab) check(provision bool) error {
 		return errors.New("use a Linux amd64 workstation")
 	}
 	tools := []string{"podman", "kubectl", "ssh", "ssh-keygen", "tar", "git", "go"}
+	if l.ACLUpdates {
+		tools = append(tools, "openssl")
+	}
 	if l.Environment == "local" {
 		tools = append(tools, "sudo", "kind", "ip", "nsenter", "iptables")
 	}
