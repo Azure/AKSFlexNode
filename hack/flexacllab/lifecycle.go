@@ -32,6 +32,13 @@ func (l *lab) lifecycleLab() error {
 	if l.Environment != "local" || l.Mode != "container" {
 		return errors.New("lifecycle requires a disposable local container lab")
 	}
+	return l.localTestLab()
+}
+
+func (l *lab) localTestLab() error {
+	if l.Environment != "local" {
+		return errors.New("requires a disposable local kind lab")
+	}
 	if ok, err := l.kindExists(); err != nil || !ok {
 		return errors.New("cannot verify the lab's kind control plane")
 	}
@@ -174,6 +181,11 @@ test "$(machinectl show "$slot" -p State --value)" = running`)
 	})
 	if err != nil {
 		return fmt.Errorf("check active worker and bootstrap input cleanup: %w", err)
+	}
+	if l.ACLUpdates {
+		if err = l.checkTrident(); err != nil {
+			return fmt.Errorf("check active slot after worker change: %w", err)
+		}
 	}
 	return l.smoke("local")
 }

@@ -70,6 +70,62 @@ For `kubectl` operations use the lab kubeconfig. To inspect the live agent,
 run `sudo ctr -n aks-flex task exec --exec-id debug --tty aks-flex-node /bin/bash`
 from `flexacllab ssh local`.
 
+## ACL A/B servicing
+
+Use a fresh **local kind** lab with an A/B-capable ACL KVM disk, Trident
+0.31 or later, and the matching KVM COSI for a different build. Install
+OpenSSL on the workstation. This test drains and reboots the guest. Keep
+other update controllers out of this lab. Use the exact `IMAGE_VERSION`
+including any SKU suffix, not `VERSION_ID`. For example, with matching
+November builds:
+
+```sh
+flexacllab --state-dir .flexacllab-ab up --acl-updates --image ./acl-20261128.1.qcow2
+flexacllab --state-dir .flexacllab-ab test acl-update
+flexacllab --state-dir .flexacllab-ab test acl-update \
+  --cosi ./acl-20261129.1.cosi --target-version 3.20261129.1 --handoff --rollback --log-file
+flexacllab --state-dir .flexacllab-ab down
+```
+
+`--acl-updates` sets the [production host opt-in](../../docs/usage/azure-container-linux.md#os-updates)
+at bootstrap and on lifecycle rejoin. It never enrolls the Machine in a
+rollout. The container lifecycle tests check the new slot's Trident binding
+after repave, and exercise deletion with a stale request. For an upgrade
+from an older agent, opt in as described in the host guide and run
+`test lifecycle nodereboot` to pick up the host machine-ID mount.
+
+Without a COSI, `test acl-update` checks effective Trident settings, the
+read-only PKI and machine-ID mounts, Kubernetes access and a workload's
+logs. With a COSI it serves a pinned Omaha response and the image via a
+temporary loopback HTTPS server. Only the disposable VM trusts its test
+certificate. The server checks the running version, `com.azure.acl.updates.aks`
+and `pin-<targetVersion>`. The harness uses the `acl.azure.com` request and
+status format, verifies stage before drain, and waits for the matching
+post-reboot commit. It checks the boot ID, `IMAGE_VERSION`, `/usr` verity
+hash, Node UID, active slot, agent artifact and Ready state before uncordon,
+then runs a new workload and reads its logs.
+
+- `--handoff` first requests a stage on an empty track and requires a real
+  `OperationFailed` response without a download or reboot. The first test
+  writer retracts its request. The lab revokes and verifies loss of its Node
+  patch permission before granting a second identity access for a new update.
+- `--rollback` requests a second drain and reboot back to the original image
+  and verifies its commit and identity in the same way.
+
+These are host protocol tests. The test writers stand in for Centerpivot
+and AKS-RP; they do not install either controller or validate a production
+Nebraska catalog. For a deployment, configure Centerpivot with
+`--trident-prefix acl.azure.com`, its rollout ConfigMap and Machine enrollment.
+Finish outstanding operations and remove the old writer's access before
+enabling its replacement.
+
+Failures leave the VM, Node and outstanding request available for inspection.
+The temporary server stops when the command exits. A failed drain or commit
+can leave the Node cordoned. Diagnose before retrying; use `down` and a fresh
+lab if the servicing outcome is unknown. If interrupted during a reboot,
+verify cleanup of `flexacllab.crt` under `/etc/pki/ca-trust/source/anchors`
+and `flexacllab.pem` under `/etc/pki/tls/certs` or discard the guest.
+
 ## Prerequisites
 
 * Go as specified in `go.mod`, Git, OpenSSH, tar, Podman and kubectl (1.31+).

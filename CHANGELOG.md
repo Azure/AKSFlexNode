@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Test Azure Container Linux servicing with `flexacllab up --acl-updates` and `flexacllab test acl-update`, including a real KVM COSI, failed stage, writer handoff and rollback.
 - Opt in to annotation-driven Azure Container Linux A/B updates with `agent.enableACLUpdates` on nspawn workers using kubelet TLS bootstrap. The Flex daemon configures the host's Trident ACL agent, follows the active worker across repaves, and defers conflicting MachineOperations.
 
 ### Changed

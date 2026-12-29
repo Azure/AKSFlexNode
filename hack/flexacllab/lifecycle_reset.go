@@ -28,6 +28,13 @@ func (l *lab) resetAndRejoin(group string, image artifact, previous string) erro
 			return err
 		}
 	case "deletion":
+		if l.ACLUpdates {
+			// A stale request must not strand the worker after confirmed
+			// deletion. No operation or IDs: Trident cannot act on it.
+			if err = l.writeUpdate(uid, "", "{}", ""); err != nil {
+				return err
+			}
+		}
 		if err = l.setMachine("", ""); err != nil {
 			return err
 		}
@@ -39,6 +46,7 @@ func (l *lab) resetAndRejoin(group string, image artifact, previous string) erro
 	}
 	if err = l.wait(5*time.Minute, func() error {
 		return l.onHost(`test ! -e /etc/systemd/system/aks-flex-node-agent.service
+test ! -e /etc/systemd/system/trident-acl-agent.service.d/zz-aks-flex-node.conf
 test ! -L /etc/systemd/system/multi-user.target.wants/aks-flex-node-agent.service
 test -z "$(ctr -n aks-flex tasks ls -q)"
 test -z "$(machinectl list-images --no-legend)"
@@ -122,6 +130,9 @@ func (l *lab) rejoinImage(image artifact, previous string) (*lab, error) {
 }
 
 func (l *lab) bootstrapLocal(extra string) error {
+	if l.ACLUpdates {
+		extra += "AKS_FLEX_NODE_CONFIG_OVERRIDES={\"agent\":{\"enableACLUpdates\":true}}\n"
+	}
 	config, err := l.localConfig()
 	if err != nil {
 		return err

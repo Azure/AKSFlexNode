@@ -74,7 +74,8 @@ echo "IMAGE_VERSION=$IMAGE_VERSION"
 echo "Kernel=$(uname -rm)"
 echo "Product UUID=$(cat /sys/class/dmi/id/product_uuid)"
 echo "SELinux=$(getenforce)"
-echo "Kubelet authentication=$(jq -r 'if .azure.bootstrapToken then "TLS bootstrap" elif .node.kubelet.kubeconfigData then "kubeconfig" else "exec credential" end' /etc/aks-flex-node/config.json)"
+echo "Kubelet authentication=$(jq -r 'if .node.kubelet.kubeconfigData then "kubeconfig" elif .azure.bootstrapToken then "TLS bootstrap" else "exec credential" end' /etc/aks-flex-node/config.json)"
+echo "ACL updates opted in=$(jq -r '.agent.enableACLUpdates // false' /etc/aks-flex-node/config.json)"
 slot=$(jq -r .activeMachine /etc/aks-flex-node/daemon-state.json)
 case "$slot" in
   kube1|kube2)
@@ -97,6 +98,8 @@ for name in trident trident-acl-agent; do
   if test "$name" = trident; then service=tridentd; fi
   echo "$name=$($name --version 2>/dev/null | head -1) · $(systemctl is-active "$service")"
 done
+echo "Trident unit=$(systemctl show trident-acl-agent -p FragmentPath --value)"
+echo "Trident drop-ins=$(systemctl show trident-acl-agent -p DropInPaths --value)"
 systemctl show trident-acl-agent -p Environment --value | tr ' ' '\n' | sed -n 's/^TRIDENT_ACL_AGENT_KUBERNETES_ANNOTATION_PREFIX=/Annotation prefix=/p'
 `
 

@@ -338,6 +338,15 @@ func (l *lab) install(t string, a artifact) error {
 		}
 		env += "AKS_FLEX_NODE_FETCH_BOOTSTRAP_DATA=true\nAKS_FLEX_NODE_CLUSTER_RESOURCE_ID=" + l.clusterID() + "\nAKS_FLEX_NODE_AGENT_POOL_NAME=" + pool + "\nAKS_FLEX_NODE_AUTH=" + auth + "\n"
 	}
+	if l.ACLUpdates {
+		override := `{"agent":{"enableACLUpdates":true}}`
+		// The native unit uses systemd EnvironmentFile. The container's
+		// bootstrap script instead reads everything after '=' literally.
+		if l.Mode == "native" {
+			override = quote(override)
+		}
+		env += "AKS_FLEX_NODE_CONFIG_OVERRIDES=" + override + "\n"
+	}
 	if err = l.put(t, dir+"bootstrap.env", strings.NewReader(env)); err != nil {
 		return err
 	}
