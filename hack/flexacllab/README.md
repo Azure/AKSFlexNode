@@ -25,8 +25,50 @@ then schedules a BusyBox pod on each worker and checks its output through
 `kubectl logs`. Use `test smoke azure` or `test smoke local` to select one
 worker in a hybrid lab. It leaves failed probes for inspection. `inspect` reads host,
 agent, kubelet, certificate and Trident facts where available. It does not
-configure updates. Use the existing [container](../acl-container/README.md)
-and [native](../acl/README.md) harnesses for the full lifecycle suites.
+configure updates. See the [container design](../../docs/design/acl-agent-container.md)
+and the [native harness](../acl/README.md) for the temporary binary install.
+
+## Lifecycle tests
+
+Use a disposable **local kind lab with a containerized source build**. The suite
+checks the VM UUID, kind container ID and cluster CA before changing the worker.
+It replaces Nodes, reboots the guest and resets the agent. It refuses Azure,
+hybrid and native labs. The `machines` group uses temporary stand-ins for
+Arc's discovery file and challenge directory. No Azure subscription is needed.
+
+```sh
+flexacllab up --environment local --image ./acl.qcow2
+flexacllab test lifecycle container cluster
+flexacllab test lifecycle --log-file
+flexacllab down
+```
+
+With no group names, run all groups. Selected groups run once in the order
+below. The first failure stops the suite and preserves the environment. Use
+`status`, `logs local`, `inspect local` and `ssh local` to diagnose it. Run
+`up` again after correcting a failed join, or `down` to start over. If an
+upgrade was interrupted after switching the running image, restore the
+desired build with `upgrade local --source DIR` before rerunning the suite.
+
+| Group | What it checks |
+| --- | --- |
+| `container` | Agent scope, SELinux enforcing and `spc_t`, host paths and tools, bpffs unmount, nspawn hooks and absence of a native install |
+| `cluster` | Active worker, bootstrap input cleanup, applied controller goal, workload and logs |
+| `repave` | Changed Machine goal, Node replacement, alternate slot and old slot cleanup |
+| `nodereboot` | `NodeReboot` MachineOperation, new nspawn leader and lifecycle jobs |
+| `machines` | Worker survival through agent restarts, synthetic read-only Arc mounts, forced stop, host reboot and stable Node identity |
+| `upgrade` | OCI candidate activation, worker binary sync, failed activation and recovery, invalid request rejection and return to the original image |
+| `agentreset` | `AgentReset` MachineOperation, cleanup and rejoin with an explicit image |
+| `reset` | Reset unit, retained installer and cached-image rejoin with the registry offline |
+| `deletion` | Missing Machine plus deletion taint, permanent bootstrap failure and recovery with fresh inputs |
+
+`upgrade` and `reset` use the lab registry and require a source or Git build.
+`machines` and `upgrade` respect the agent unit's five-start limit and may
+wait for previous starts to age out. The forced-stop test temporarily runs a
+nonresponsive workload in the agent scope via a `/run` systemd drop-in.
+For `kubectl` operations use the lab kubeconfig. To inspect the live agent,
+run `sudo ctr -n aks-flex task exec --exec-id debug --tty aks-flex-node /bin/bash`
+from `flexacllab ssh local`.
 
 ## Prerequisites
 

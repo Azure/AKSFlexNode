@@ -433,16 +433,8 @@ func (l *lab) localConfig() (string, error) {
 		return "", err
 	}
 	name := l.node("local")
-	id := "/subscriptions/" + zeroID + "/resourceGroups/local/providers/Microsoft.ContainerService/managedClusters/" + l.name()
-	machine := fmt.Sprintf(`{
-  "name": %q, "id": %q, "type": "Microsoft.ContainerService/managedClusters/agentPools/machines",
-  "properties": {
-    "eTag": "1", "provisioningState": "Succeeded",
-    "kubernetes": {"orchestratorVersion": %q, "nodeLabels": {}, "nodeTaints": []}
-  }
-}`, name, id+"/agentPools/"+pool+"/machines/"+name, version)
-	patch, _ := json.Marshal(map[string]any{"data": map[string]string{name + ".json": machine}})
-	if _, err = l.kubectl("-n", "kube-system", "patch", "cm/aks-flex-machines", "--type=merge", "-p", string(patch)); err != nil {
+	id := l.localClusterID()
+	if err = l.setMachine(version, "1"); err != nil {
 		return "", err
 	}
 	token, err := l.sudo("podman", "exec", l.KindID, "kubeadm", "token", "create", "--ttl=24h", "--groups=system:bootstrappers:aks-flex-node")
@@ -462,4 +454,29 @@ func (l *lab) localConfig() (string, error) {
   "components": {"kubernetes": %q}, "networking": {"dnsServiceIP": %q},
   "node": {"kubelet": {"clusterFQDN": "%s:6443", "caCertData": %q, "nodeIP": %q}}
 }`, zeroID, zeroID, pool, token, id, name, proxy, version, dns, apiIP, ca, workerIP), nil
+}
+
+func (l *lab) localClusterID() string {
+	return "/subscriptions/" + zeroID + "/resourceGroups/local/providers/Microsoft.ContainerService/managedClusters/" + l.name()
+}
+
+// A null ConfigMap entry removes the goal, as AKS does before a deletion signal.
+func (l *lab) setMachine(version, settings string) error {
+	name := l.node("local")
+	var entry any
+	if version != "" {
+		entry = fmt.Sprintf(`{
+  "name": %q, "id": %q, "type": "Microsoft.ContainerService/managedClusters/agentPools/machines",
+  "properties": {
+    "eTag": %q, "provisioningState": "Succeeded",
+    "kubernetes": {"orchestratorVersion": %q, "nodeLabels": {}, "nodeTaints": []}
+  }
+}`, name, l.localClusterID()+"/agentPools/"+pool+"/machines/"+name, settings, version)
+	}
+	patch, err := json.Marshal(map[string]any{"data": map[string]any{name + ".json": entry}})
+	if err != nil {
+		return err
+	}
+	_, err = l.kubectl("-n", "kube-system", "patch", "cm/aks-flex-machines", "--type=merge", "-p", string(patch))
+	return err
 }

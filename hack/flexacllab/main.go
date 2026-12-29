@@ -137,11 +137,13 @@ func command() *cobra.Command {
 		{"check", "Check lab prerequisites"}, {"up", "Create or resume the lab"}, {"down", "Delete the lab's resources"},
 		{"status", "Show workers and Kubernetes access"}, {"kubeconfig", "Print only the absolute kubeconfig path"},
 		{"inspect [all|azure|local]", "Inspect workers read-only"}, {"ssh TARGET", "Open an SSH session"}, {"logs TARGET", "Show recent agent and bootstrap journal events"},
-		{"start TARGET", "Start a worker"}, {"stop TARGET", "Stop a worker"}, {"upgrade TARGET", "Activate an agent artifact"}, {"test smoke [TARGET]", "Check registration, workload execution and logs"},
+		{"start TARGET", "Start a worker"}, {"stop TARGET", "Stop a worker"}, {"upgrade TARGET", "Activate an agent artifact"},
+		{"test smoke [TARGET] | lifecycle [GROUP...]", "Run smoke or local container lifecycle checks"},
 	} {
 		c := &cobra.Command{Use: spec.use, Short: spec.help, Args: cobra.NoArgs}
 		if c.Name() == "test" {
-			c.Args = cobra.RangeArgs(1, 2)
+			c.Args = cobra.MinimumNArgs(1)
+			c.Long = "Run smoke [all|local|azure] or lifecycle [GROUP...] on a disposable local container lab.\nLifecycle groups (in execution order): " + strings.Join(lifecycleGroups, ", ")
 		} else if strings.Contains(c.Use, "TARGET") {
 			c.Args = cobra.ExactArgs(1)
 		}
@@ -325,8 +327,11 @@ func (l *lab) dispatch(action string, args []string, opts state) (err error) {
 	case "status":
 		defer l.access()
 	case "test":
-		if args[0] != "smoke" {
-			return errors.New("expected test smoke")
+		if args[0] == "lifecycle" {
+			return l.lifecycle(args[1:])
+		}
+		if args[0] != "smoke" || len(args) > 2 {
+			return errors.New("expected test smoke [TARGET] or test lifecycle [GROUP...]")
 		}
 		args = args[1:]
 	}

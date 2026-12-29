@@ -26,6 +26,7 @@ Use the Microsoft Learn Flex nodes article series as the primary Azure deploymen
 ## Understand the system
 
 - [Architecture overview](design.md) explains the host, nspawn worker, AKS, and lifecycle model.
+- [Containerized agent on Azure Container Linux](design/acl-agent-container.md) explains the agent image, host integration, upgrades, and recovery.
 - [AKS resource provider and agent interaction](design/agent-and-aks.md) describes machine goal state and lifecycle signals.
 - [In-cluster machine flow](design/in-cluster-machine.md) describes the E2E and development backend.
 - [Bootstrap script design](design/storage-backed-bootstrap.md) describes generated and runtime-fetched bootstrap data.

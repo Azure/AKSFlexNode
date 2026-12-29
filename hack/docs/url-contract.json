@@ -86,6 +86,23 @@
       ]
     },
     {
+      "path": "docs/design/acl-agent-container.md",
+      "protectAnchors": true,
+      "anchors": [
+        "agentupgrade-by-image",
+        "architecture",
+        "machines-belong-to-the-host",
+        "reset",
+        "security",
+        "selinux",
+        "the-entrypoint",
+        "the-hosts-tools",
+        "the-image",
+        "units-and-files",
+        "what-changes-in-the-agent"
+      ]
+    },
+    {
       "path": "docs/design/agent-and-aks.md",
       "protectAnchors": true,
       "anchors": [
@@ -547,24 +564,6 @@
       ]
     },
     {
-      "path": "hack/acl-container/README.md",
-      "protectAnchors": false,
-      "anchors": [
-        "azure-container-linux-harness-the-agent-in-a-container",
-        "files",
-        "inside-the-agents-container",
-        "on-the-vm",
-        "quick-start",
-        "requirements",
-        "settings",
-        "tested-environment",
-        "the-acl-image",
-        "troubleshooting",
-        "what-check-covers",
-        "working-with-the-node"
-      ]
-    },
-    {
       "path": "hack/acl/README.md",
       "protectAnchors": true,
       "anchors": [
@@ -606,6 +605,7 @@
         "aks-and-hybrid",
         "developing-the-agent",
         "flexacllab",
+        "lifecycle-tests",
         "prerequisites",
         "state-and-troubleshooting"
       ]
