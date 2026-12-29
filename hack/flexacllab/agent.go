@@ -468,6 +468,13 @@ func (a artifact) parameters() map[string]string {
 
 func (l *lab) operation(t, kind string, params map[string]string, wantPhase, wantReason string) error {
 	name := "flex-" + strings.ToLower(kind) + "-" + randomID(6)
+	if err := l.createOperation(t, name, kind, params); err != nil {
+		return err
+	}
+	return l.awaitOperation(name, kind, wantPhase, wantReason)
+}
+
+func (l *lab) createOperation(t, name, kind string, params map[string]string) error {
 	spec := map[string]any{"machineRef": l.node(t), "operationKind": kind, "ttlSecondsAfterFinished": 3600}
 	if params != nil {
 		spec["parameters"] = params
@@ -477,9 +484,11 @@ func (l *lab) operation(t, kind string, params map[string]string, wantPhase, wan
 		return err
 	}
 	l.detail("request machineoperation/%s", name)
-	if _, err = l.kubeInput(string(op), "create", "-f", "-"); err != nil {
-		return err
-	}
+	_, err = l.kubeInput(string(op), "create", "-f", "-")
+	return err
+}
+
+func (l *lab) awaitOperation(name, kind, wantPhase, wantReason string) error {
 	for deadline := time.Now().Add(30 * time.Minute); time.Now().Before(deadline); {
 		status, err := l.kubectl("get", "machineoperation", name, "-o", `jsonpath={.status.phase}|{.status.conditions[?(@.type=="Completed")].reason}`)
 		if err != nil {

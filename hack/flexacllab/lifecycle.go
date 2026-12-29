@@ -259,7 +259,12 @@ func (l *lab) nodeReboot() error {
 			return err
 		}
 	}
-	if err = l.operation("local", "NodeReboot", nil, "Complete", ""); err != nil {
+	if l.ACLUpdates {
+		err = l.deferredReboot(slot, leader)
+	} else {
+		err = l.operation("local", "NodeReboot", nil, "Complete", "")
+	}
+	if err != nil {
 		return err
 	}
 	current, err := l.leader(slot)
@@ -273,4 +278,39 @@ func (l *lab) nodeReboot() error {
 		}
 	}
 	return l.ready("local")
+}
+
+// An unanswered request holds a disruptive MachineOperation. Use a payload
+// with no operation or ID so Trident cannot actually service it.
+func (l *lab) deferredReboot(slot, leader string) error {
+	uid, err := l.uid()
+	if err != nil {
+		return err
+	}
+	if err = l.writeUpdate(uid, "", "{}", ""); err != nil {
+		return err
+	}
+	name := "flex-nodereboot-" + randomID(6)
+	if err = l.createOperation("local", name, "NodeReboot", nil); err != nil {
+		return err
+	}
+	if err = l.wait(2*time.Minute, func() error {
+		status, err := l.kubectl("get", "machineoperation", name, "-o", `jsonpath={.status.phase}|{.status.conditions[?(@.type=="Completed")].reason}`)
+		if err != nil {
+			return err
+		}
+		if status != "Pending|WaitingForACLUpdate" {
+			return errors.New("expected a pending NodeReboot waiting on ACL servicing")
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if current, err := l.leader(slot); err != nil || current != leader {
+		return errors.New("worker restarted while OS servicing was unresolved")
+	}
+	if err = l.writeUpdate(uid, "{}", "", ""); err != nil {
+		return err
+	}
+	return l.awaitOperation(name, "NodeReboot", "Complete", "")
 }
