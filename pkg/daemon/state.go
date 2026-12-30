@@ -36,6 +36,9 @@ type State struct {
 	PreviousSettingsVersion   string `json:"previousSettingsVersion,omitempty"`
 	PreviousKubernetesVersion string `json:"previousKubernetesVersion,omitempty"`
 	ActiveMachine             string `json:"activeMachine,omitempty"`
+	// During an ACL repave the other nspawn slot is stopped but still owns
+	// Trident's PKI until the service has switched to ActiveMachine.
+	ACLHandoffPending bool `json:"aclHandoffPending,omitempty"`
 }
 
 type activeMachine struct {

@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Opt in to annotation-driven Azure Container Linux A/B updates with `agent.enableACLUpdates` on nspawn workers using kubelet TLS bootstrap. The Flex daemon configures the host's Trident ACL agent, follows the active worker across repaves, and defers conflicting MachineOperations.
+
+### Changed
+
+- Update Unbounded to `v0.32.0`. ACL nspawn workers get a read-only host machine ID mount on their next start. The shared LocalDNS CoreDNS default moves from `1.12.3` to `1.14.7`.
+
 ### Fixed
 
 - Fix Azure Arc managed identity discovery during bootstrap and ARM Machine registration for the containerized agent on Azure Container Linux.

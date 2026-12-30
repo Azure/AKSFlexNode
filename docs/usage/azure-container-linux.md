@@ -134,7 +134,66 @@ On the host:
 
 ## OS updates
 
-How Azure Container Linux flex nodes take OS updates, in place with a reboot or by reimaging, and what cordons and drains the node first, isn't defined yet; it's tracked in [#379](https://github.com/Azure/AKSFlexNode/issues/379). The agent's state is under `/etc`, `/opt`, and `/var`, which an in-place image update keeps, but that hasn't been tested. Until it is, treat an OS update like any other disruptive operation: cordon and drain the node first, and check that it's `Ready` and `aks-flex-node-agent.service` is active afterwards.
+An ACL host can opt into in-place A/B updates through the image's
+`trident-acl-agent.service`. This is experimental and off by default. It
+requires nspawn isolation, kubelet TLS bootstrap, a working Trident A/B
+installation and an `IMAGE_VERSION` matching the package published for the
+host's exact SKU. Use Trident 0.31 or later for failed-boot detection.
+
+**Before enabling it**, restrict changes to the Node's `acl.azure.com/update-request`
+annotation to a single trusted orchestrator, including validation of the
+permitted update servers and applications. A request can replace the host OS.
+Configure the orchestrator and admission policy with the same `acl.azure.com`
+prefix. Enrollment in a rollout is separate from host opt-in.
+
+Set `agent.enableACLUpdates` to `true` in the host configuration. For example,
+the following `bootstrap.env` setting merges the opt-in with AKS bootstrap data:
+
+```text
+AKS_FLEX_NODE_CONFIG_OVERRIDES={"agent":{"enableACLUpdates":true}}
+```
+
+On an existing host, change `/etc/aks-flex-node/config.json` and restart
+`aks-flex-node-agent.service`. The same setting applies to container and
+native agent installs. After the worker joins, the daemon uses the applied
+slot's API CA and binds its kubelet PKI directory read-only into the Trident
+service. The service follows certificate rotation and gets the Node name from
+the certificate. The generated `/etc/aks-flex-node/trident-acl-agent/kubeconfig`
+references that certificate; it contains no embedded worker key or bootstrap
+token. The `zz-aks-flex-node.conf` drop-in selects annotation mode and requires
+`IMAGE_VERSION` rather than falling back to `0.0.0`. Check the effective
+settings with `systemctl cat trident-acl-agent` and verify the service is active
+before enrollment. A worker created before this support obtains the read-only
+`/run/unbounded/host/machine-id` mount on its next nspawn start.
+
+During repave, the new worker can serve while Trident switches to its PKI.
+If the switch fails, `aclHandoffPending` in `daemon-state.json` stays true.
+The daemon retries automatically, including after restart and when the new
+Node already has a request. It retains the stopped worker until it verifies
+systemd's loaded PKI binding and, for a running Trident process, its live
+mount. If Trident is stopped, the daemon reloads systemd and verifies the
+binding for the next start. An outstanding SDK reload or an unverifiable
+binding keeps the handoff pending. Once verified, the daemon retires the
+old slot and clears the flag. Another
+repave waits for cleanup. If the flag persists, inspect the Flex daemon and
+Trident service journals. Confirmed ARM Machine deletion still resets both slots.
+
+The orchestrator selects the image, stages it, cordons or taints and drains
+the Node before finalizing, and owns the decision to return it to service or
+request rollback. `acl.azure.com/update-status` success for finalize or rollback
+only arms the reboot. Wait for matching `acl.azure.com/update-commit-status`,
+the expected booted version and a Ready Node. Neither the Flex agent nor the
+host selects a rollout or initiates a fallback update.
+
+Pause new requests and finish any outstanding operation before disabling the
+setting, resetting locally, deleting the Node for a repave, downgrading the
+agent or transferring ownership. Restart the Flex agent after changing the
+setting. If a stale request prevents cleanup, first verify the host is idle
+and no commit is pending, then have the writer remove its request annotation.
+Disable and reset remove the Flex-managed files and disable Trident
+only if Flex enabled it. Older Flex releases do not perform this cleanup.
+To transfer control, stop the previous writer and switch cluster policy and
+permissions together. No host change or Node replacement is needed.
 
 ## The agent on the host
 

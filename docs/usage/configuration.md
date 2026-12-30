@@ -111,6 +111,7 @@ Earlier configs can contain `azure.arc.machineName`, `azure.arc.resourceGroup`, 
 | `agent.machineReconcileInterval` | duration string | Daemon interval for re-reading machine state. Uses Go duration syntax. | `10m` |
 | `agent.requireMachineRegistration` | boolean | Fails bootstrap when the AKS machine resource cannot be read or created. When false, registration is best-effort. | `true` with Arc, service principal, or managed identity; otherwise `false` |
 | `agent.machineOperationMode` | string | MachineOperation handling mode. | `auto` |
+| `agent.enableACLUpdates` | boolean | Opt the host into [annotation-driven ACL A/B updates](azure-container-linux.md#os-updates). Requires an Azure Container Linux host, nspawn isolation, kubelet TLS bootstrap and the image's Trident ACL agent. | `false` |
 
 ## Components
 
