@@ -305,31 +305,6 @@ func TestRollbackAgentUpgradeFilesRetriesAfterHostLinkWasRestored(t *testing.T) 
 	}
 }
 
-func TestFilesHaveEqualSHA256(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-	first := filepath.Join(dir, "first")
-	second := filepath.Join(dir, "second")
-	if err := os.WriteFile(first, []byte("same"), 0o600); err != nil {
-		t.Fatalf("WriteFile first: %v", err)
-	}
-	if err := os.WriteFile(second, []byte("same"), 0o600); err != nil {
-		t.Fatalf("WriteFile second: %v", err)
-	}
-	equal, err := filesHaveEqualSHA256(first, second)
-	if err != nil || !equal {
-		t.Fatalf("filesHaveEqualSHA256 = %v, %v", equal, err)
-	}
-	if err := os.WriteFile(second, []byte("different"), 0o600); err != nil {
-		t.Fatalf("WriteFile second: %v", err)
-	}
-	equal, err = filesHaveEqualSHA256(first, second)
-	if err != nil || equal {
-		t.Fatalf("filesHaveEqualSHA256 = %v, %v", equal, err)
-	}
-}
-
 // TestAgentUpgradePathsUnder covers the host layout used by agent upgrade.
 //
 // Under the legacy root it must reproduce the absolute paths released versions

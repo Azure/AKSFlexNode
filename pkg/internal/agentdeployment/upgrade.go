@@ -7,10 +7,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/Azure/AKSFlexNode/pkg/utils/utilexec"
@@ -440,20 +438,8 @@ func rollbackAgentUpgradeFiles(paths UpgradePaths, signal *UpgradeSignal, mode i
 	return nil
 }
 
-func filesHaveEqualSHA256(firstPath, secondPath string) (bool, error) {
-	first, err := fileSHA256(firstPath)
-	if err != nil {
-		return false, err
-	}
-	second, err := fileSHA256(secondPath)
-	if err != nil {
-		return false, err
-	}
-	return first == second, nil
-}
-
 func filesHaveEqualWorkerSHA256(hostPath, workerPath string) (bool, error) {
-	hostDigest, err := fileSHA256(hostPath)
+	hostDigest, err := utilio.SHA256RegularFile(hostPath, upgradeMaxBinaryBytes)
 	if err != nil {
 		return false, err
 	}
@@ -464,31 +450,4 @@ func filesHaveEqualWorkerSHA256(hostPath, workerPath string) (bool, error) {
 	defer root.Close() //nolint:errcheck // read result is authoritative
 	workerDigest, err := utilio.SHA256RegularFileInRoot(root, relative, upgradeMaxBinaryBytes)
 	return hostDigest == workerDigest, err
-}
-
-func fileSHA256(path string) ([sha256.Size]byte, error) {
-	var digest [sha256.Size]byte
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0) //nolint:gosec // fixed root-owned agent paths
-	if err != nil {
-		return digest, err
-	}
-	defer file.Close() //nolint:errcheck // read result is authoritative
-	info, err := file.Stat()
-	if err != nil {
-		return digest, err
-	}
-	if !info.Mode().IsRegular() {
-		return digest, fmt.Errorf("%s is not a regular file", path)
-	}
-	hasher := sha256.New()
-	limited := io.LimitReader(file, upgradeMaxBinaryBytes+1)
-	n, err := io.Copy(hasher, limited)
-	if err != nil {
-		return digest, err
-	}
-	if n > upgradeMaxBinaryBytes {
-		return digest, fmt.Errorf("agent binary exceeds %d-byte limit", upgradeMaxBinaryBytes)
-	}
-	copy(digest[:], hasher.Sum(nil))
-	return digest, nil
 }

@@ -114,6 +114,10 @@ func InstallFileInRoot(root *os.Root, filename string, r io.Reader, perm os.File
 
 func openRegularFileInRoot(root *os.Root, filename string) (*os.File, error) {
 	file, err := root.OpenFile(filename, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	return checkedRegularFile(file, err, filename)
+}
+
+func checkedRegularFile(file *os.File, err error, filename string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -149,6 +153,22 @@ func ReadRegularFileInRoot(root *os.Root, filename string, maxBytes int64) ([]by
 	return content, nil
 }
 
+// SHA256RegularFile hashes a size-limited host file without blocking on special files.
+// The caller must provide a trusted host path; symlinks are followed.
+func SHA256RegularFile(filename string, maxBytes int64) ([sha256.Size]byte, error) {
+	var digest [sha256.Size]byte
+	if maxBytes <= 0 || maxBytes == math.MaxInt64 {
+		return digest, fmt.Errorf("invalid maxBytes: %d", maxBytes)
+	}
+	file, err := os.OpenFile(filename, os.O_RDONLY|syscall.O_NONBLOCK, 0) //nolint:gosec // caller provides trusted host path
+	file, err = checkedRegularFile(file, err, filename)
+	if err != nil {
+		return digest, err
+	}
+	defer file.Close() //nolint:errcheck // read result is authoritative
+	return hashRegularFile(file, maxBytes)
+}
+
 // SHA256RegularFileInRoot rejects special files before reading worker-controlled content.
 func SHA256RegularFileInRoot(root *os.Root, filename string, maxBytes int64) ([sha256.Size]byte, error) {
 	var digest [sha256.Size]byte
@@ -160,6 +180,11 @@ func SHA256RegularFileInRoot(root *os.Root, filename string, maxBytes int64) ([s
 		return digest, err
 	}
 	defer file.Close() //nolint:errcheck // read result is authoritative
+	return hashRegularFile(file, maxBytes)
+}
+
+func hashRegularFile(file *os.File, maxBytes int64) ([sha256.Size]byte, error) {
+	var digest [sha256.Size]byte
 	hasher := sha256.New()
 	n, err := io.Copy(hasher, io.LimitReader(file, maxBytes+1))
 	if err != nil {

@@ -1,6 +1,7 @@
 package utilio
 
 import (
+	"crypto/sha256"
 	"errors"
 	"os"
 	"path/filepath"
@@ -8,6 +9,33 @@ import (
 	"syscall"
 	"testing"
 )
+
+func TestSHA256RegularFile(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "agent")
+	if err := os.WriteFile(path, []byte("agent"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "current")
+	if err := os.Symlink(path, link); err != nil {
+		t.Fatal(err)
+	}
+	digest, err := SHA256RegularFile(link, 5)
+	if err != nil || digest != sha256.Sum256([]byte("agent")) {
+		t.Fatalf("hash symlinked host binary: %x, %v", digest, err)
+	}
+	if _, err := SHA256RegularFile(path, 4); !errors.Is(err, ErrFileTooLarge) {
+		t.Fatalf("oversized file error = %v", err)
+	}
+	fifo := filepath.Join(dir, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SHA256RegularFile(fifo, 5); err == nil {
+		t.Fatal("accepted a FIFO")
+	}
+}
 
 func TestInstallFileInRootConfinesWorkerWrites(t *testing.T) {
 	t.Parallel()
