@@ -82,6 +82,12 @@ func (s *pivotProgress) observe(node gjson.Result, uid, target, server, app stri
 		return errors.New("worker Node replaced during rollout")
 	}
 	annotations := node.Get("metadata.annotations").Map()
+	// Centerpivot removes the taint on entering Recovering, but can retain
+	// the finalize request until displaced workloads have recovered. Only
+	// accept this after observing a tainted finalize and its matching commit.
+	if s.finalize.ID != "" && s.finalize.status(annotations["acl.azure.com/update-commit-status"].String(), "commit") == "Success" {
+		s.committed = true
+	}
 	s.tainted = false
 	s.requested = annotations[requestKey].Exists()
 	for _, t := range node.Get("spec.taints").Array() {
@@ -101,16 +107,13 @@ func (s *pivotProgress) observe(node gjson.Result, uid, target, server, app stri
 			}
 			s.stage = req
 		case "finalize":
-			if !s.tainted || s.stage.Update != req.Update || s.stage.ID == req.ID || s.finalize.ID != "" && s.finalize != req {
+			if (!s.tainted && !s.committed) || s.stage.Update != req.Update || s.stage.ID == req.ID || s.finalize.ID != "" && s.finalize != req {
 				return errors.New("finalize without prior stage, a new operation ID and a drain taint")
 			}
 			s.finalize = req
 		default:
 			return errors.New("unexpected update operation")
 		}
-	}
-	if s.finalize.ID != "" && s.finalize.status(annotations["acl.azure.com/update-commit-status"].String(), "commit") == "Success" {
-		s.committed = true
 	}
 	return nil
 }

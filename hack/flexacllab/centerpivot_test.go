@@ -97,6 +97,7 @@ func TestPivotSequence(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			s := &pivotProgress{}
+			var commit string
 			observe := func(req updateRequest, tainted bool) error {
 				data, err := json.Marshal(req)
 				if err != nil {
@@ -106,7 +107,7 @@ func TestPivotSequence(t *testing.T) {
 				if tainted {
 					taints = append(taints, map[string]string{"key": pivotPrefix + "updating", "effect": "NoSchedule"})
 				}
-				node, err := json.Marshal(map[string]any{"metadata": map[string]any{"uid": "worker", "annotations": map[string]string{requestKey: string(data)}}, "spec": map[string]any{"taints": taints}})
+				node, err := json.Marshal(map[string]any{"metadata": map[string]any{"uid": "worker", "annotations": map[string]string{requestKey: string(data), "acl.azure.com/update-commit-status": commit}}, "spec": map[string]any{"taints": taints}})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -123,6 +124,19 @@ func TestPivotSequence(t *testing.T) {
 			}
 			if err := observe(req, tc.tainted); (err == nil) != tc.ok {
 				t.Fatalf("finalize: %v", err)
+			}
+			if tc.ok {
+				if observe(req, false) == nil {
+					t.Fatal("accepted untainted finalize before commit")
+				}
+				commit = `{"schemaVersion":"1.0","nodeUpdateId":"` + req.Update + `","operationId":"` + stage.ID + `","operation":"commit","code":"Success"}`
+				if observe(req, false) == nil {
+					t.Fatal("accepted an unrelated commit")
+				}
+				commit = strings.Replace(commit, stage.ID, req.ID, 1)
+				if err := observe(req, false); err != nil || !s.committed {
+					t.Fatalf("recovery: %v", err)
+				}
 			}
 		})
 	}
