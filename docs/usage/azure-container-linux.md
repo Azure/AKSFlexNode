@@ -170,7 +170,11 @@ During repave, the new worker can serve while Trident switches to its PKI.
 If the switch fails, `aclHandoffPending` in `daemon-state.json` stays true.
 The daemon retries automatically, including after restart and when the new
 Node already has a request. It retains the stopped worker until it verifies
-the live PKI mount, then retires that slot and clears the flag. Another
+systemd's loaded PKI binding and, for a running Trident process, its live
+mount. If Trident is stopped, the daemon reloads systemd and verifies the
+binding for the next start. An outstanding SDK reload or an unverifiable
+binding keeps the handoff pending. Once verified, the daemon retires the
+old slot and clears the flag. Another
 repave waits for cleanup. If the flag persists, inspect the Flex daemon and
 Trident service journals. Confirmed ARM Machine deletion still resets both slots.
 

@@ -35,6 +35,8 @@ const (
 	aclWaitLimit = aclupdate.StageTimeout + aclupdate.FinalizeTimeout + 5*time.Minute
 	aclRetry     = 30 * time.Second
 	aclWaiting   = "WaitingForACLUpdate"
+	aclUnit      = "trident-acl-agent.service"
+	aclPKI       = "/var/lib/kubelet/pki"
 )
 
 func aclConfig(enabled bool) aclupdate.Config {
@@ -79,12 +81,14 @@ func aclGoal(cfg *config.Config, root isolation.NodeRoot) (*goalstates.NodeStart
 // Run under the existing lifecycle lock after startup/upgrade judgment. A
 // failed optional service must not fail a join or trigger agent rollback.
 type aclHost struct {
-	cfg      *config.Config
-	log      *slog.Logger
-	apply    func(context.Context, *slog.Logger, *goalstates.NodeStart, aclupdate.Config) error
-	root     func(string) isolation.NodeRoot
-	lastSlot string
-	next     time.Time
+	cfg       *config.Config
+	log       *slog.Logger
+	apply     func(context.Context, *slog.Logger, *goalstates.NodeStart, aclupdate.Config) error
+	systemctl func(context.Context, ...string) (string, error)
+	stat      func(string) (os.FileInfo, error)
+	root      func(string) isolation.NodeRoot
+	lastSlot  string
+	next      time.Time
 }
 
 func newACLHost(cfg *config.Config, log *slog.Logger) *aclHost {
@@ -95,44 +99,54 @@ func newACLHost(cfg *config.Config, log *slog.Logger) *aclHost {
 	if !isACL {
 		return nil
 	}
-	return &aclHost{cfg: cfg, log: log, apply: applyACLConfig, root: func(slot string) isolation.NodeRoot { return nspawn.Root(slot) }}
+	return &aclHost{
+		cfg: cfg, log: log, apply: aclupdate.Reconcile, stat: os.Stat,
+		root: func(slot string) isolation.NodeRoot { return nspawn.Root(slot) },
+		systemctl: func(ctx context.Context, args ...string) (string, error) {
+			return utilexec.OutputCmd(ctx, log, "systemctl", args...)
+		},
+	}
 }
 
-func applyACLConfig(ctx context.Context, log *slog.Logger, gs *goalstates.NodeStart, cfg aclupdate.Config) error {
-	if err := aclupdate.Reconcile(ctx, log, gs, cfg); err != nil || !cfg.Enabled {
+func (h *aclHost) applyACLConfig(ctx context.Context, gs *goalstates.NodeStart, cfg aclupdate.Config, handoff bool) error {
+	if err := h.apply(ctx, h.log, gs, cfg); err != nil || !cfg.Enabled || !handoff {
 		return err
 	}
-	// The shared reconciler also returns nil when unit discovery fails. An
-	// unmanaged host has no binding to protect; otherwise verify the live
-	// mount rather than trusting a drop-in written before a failed restart.
-	if _, err := os.Lstat(goalstates.SystemdSystemDir + "/trident-acl-agent.service.d/" + cfg.DropInName); os.IsNotExist(err) {
-		return nil
-	} else if err != nil {
-		return err
+	// Unbounded v0.32 can return nil when unit discovery fails, even with a
+	// reload outstanding. Leave its marker intact for the SDK's next retry.
+	if _, err := h.stat(cfg.ConfigDir + "/reload-pending"); err == nil {
+		return fmt.Errorf("pending Trident service reload")
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("check Trident reload marker: %w", err)
 	}
-	out, err := utilexec.OutputCmd(ctx, log, "systemctl", "show", "--property", "MainPID", "--value", "trident-acl-agent.service")
+	unit, err := h.tridentUnit(ctx)
 	if err != nil {
-		return fmt.Errorf("get Trident PID: %w", err)
+		return err
 	}
-	pid, err := strconv.Atoi(strings.TrimSpace(out))
-	if err != nil || pid < 0 || pid == 1 {
-		return fmt.Errorf("no active Trident process")
-	}
-	const pki = "/var/lib/kubelet/pki"
-	if pid == 0 {
-		// No process holds the old mount. Confirm the next start cannot
-		// bind it either, even if unit discovery skipped configuration.
-		data, err := os.ReadFile(goalstates.SystemdSystemDir + "/trident-acl-agent.service.d/" + cfg.DropInName)
-		if err != nil || !strings.Contains(string(data), "\nBindReadOnlyPaths="+gs.Root().Path(pki)+":"+pki+"\n") {
-			return fmt.Errorf("cannot confirm Trident's next PKI binding")
+	// With no process we cannot inspect the mount. Require a successful
+	// reload and re-read the manager's binding for the next start. A process
+	// that appeared during the reload must also pass the live mount check.
+	if unit.pid == 0 || unit.needsReload {
+		if _, err = h.systemctl(ctx, "daemon-reload"); err != nil {
+			return fmt.Errorf("reload Trident unit: %w", err)
 		}
+		unit, err = h.tridentUnit(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	workerPKI := gs.Root().Path(aclPKI)
+	if unit.needsReload || !unit.bindsPKI(workerPKI) {
+		return fmt.Errorf("systemd has not loaded the active worker's Trident PKI binding")
+	}
+	if unit.pid == 0 {
 		return nil
 	}
-	dir, err := os.Stat(gs.Root().Path(pki))
+	dir, err := h.stat(workerPKI)
 	if err != nil {
 		return fmt.Errorf("stat worker PKI: %w", err)
 	}
-	mounted, err := os.Stat(fmt.Sprintf("/proc/%d/root%s", pid, pki))
+	mounted, err := h.stat(fmt.Sprintf("/proc/%d/root%s", unit.pid, aclPKI))
 	if err != nil {
 		return fmt.Errorf("stat Trident PKI: %w", err)
 	}
@@ -140,6 +154,47 @@ func applyACLConfig(ctx context.Context, log *slog.Logger, gs *goalstates.NodeSt
 		return fmt.Errorf("unexpected Trident binding: active worker PKI not mounted")
 	}
 	return nil
+}
+
+type tridentUnit struct {
+	pid         int
+	needsReload bool
+	bindings    string
+}
+
+func (h *aclHost) tridentUnit(ctx context.Context) (tridentUnit, error) {
+	out, err := h.systemctl(ctx, "show", "--property=LoadState,NeedDaemonReload,MainPID,BindReadOnlyPaths", aclUnit)
+	if err != nil {
+		return tridentUnit{}, fmt.Errorf("inspect Trident unit: %w", err)
+	}
+	props := make(map[string]string)
+	for line := range strings.SplitSeq(out, "\n") {
+		if key, value, ok := strings.Cut(line, "="); ok {
+			props[key] = value
+		}
+	}
+	pid, err := strconv.Atoi(props["MainPID"])
+	reload := props["NeedDaemonReload"]
+	if err != nil || pid < 0 || pid == 1 || props["LoadState"] != "loaded" || (reload != "yes" && reload != "no") {
+		return tridentUnit{}, fmt.Errorf("cannot verify loaded Trident unit")
+	}
+	return tridentUnit{pid: pid, needsReload: reload == "yes", bindings: props["BindReadOnlyPaths"]}, nil
+}
+
+func (u tridentUnit) bindsPKI(source string) bool {
+	// systemctl show renders each bind as [-]source:destination[:rbind].
+	// Reject optional or conflicting mounts on the credential directory.
+	found := false
+	for entry := range strings.FieldsSeq(u.bindings) {
+		from, to, _ := strings.Cut(strings.TrimSuffix(entry, ":rbind"), ":")
+		if to == aclPKI {
+			if from != source || found {
+				return false
+			}
+			found = true
+		}
+	}
+	return found
 }
 
 func (h *aclHost) reconcile(ctx context.Context, state *State, node *corev1.Node) bool {
@@ -169,7 +224,7 @@ func (h *aclHost) reconcile(ctx context.Context, state *State, node *corev1.Node
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	if err := h.apply(ctx, h.log, gs, aclConfig(enabled)); err != nil {
+	if err := h.applyACLConfig(ctx, gs, aclConfig(enabled), state.ACLHandoffPending); err != nil {
 		h.log.Error("Failed to reconcile trident-acl-agent; will retry", "error", err)
 		return false
 	}

@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -70,8 +72,7 @@ func TestACLParticipation(t *testing.T) {
 
 func TestACLHostConvergence(t *testing.T) {
 	t.Parallel()
-	base := t.TempDir()
-	h := &aclHost{cfg: aclTestConfig(), log: discardLogger(), root: func(slot string) isolation.NodeRoot { return nspawn.RootAt(slot, filepath.Join(base, slot)) }}
+	h := &aclHost{cfg: aclTestConfig(), log: discardLogger(), root: aclWorkerFixture(t)}
 	var calls []string
 	h.apply = func(_ context.Context, _ *slog.Logger, gs *goalstates.NodeStart, c aclupdate.Config) error {
 		if c.AnnotationPrefix != "acl.azure.com" || c.ConfigDir != "/etc/aks-flex-node/trident-acl-agent" || c.DropInName != "zz-aks-flex-node.conf" {
@@ -81,7 +82,7 @@ func TestACLHostConvergence(t *testing.T) {
 			calls = append(calls, "disable")
 			return nil
 		}
-		if gs.Kubelet.APIServer != "https://api.example.org:6443" || string(gs.Kubelet.CACertData) != gs.MachineName || gs.Root().Path("/") != filepath.Join(base, gs.MachineName) {
+		if gs.Kubelet.APIServer != "https://api.example.org:6443" || string(gs.Kubelet.CACertData) != gs.MachineName || gs.Root().Path("/") != h.root(gs.MachineName).Path("/") {
 			t.Fatal("incorrect worker binding")
 		}
 		calls = append(calls, gs.MachineName)
@@ -89,17 +90,6 @@ func TestACLHostConvergence(t *testing.T) {
 			return errors.New("transient reload failure")
 		}
 		return nil
-	}
-	for _, slot := range []string{"kube1", "kube2"} {
-		root := h.root(slot)
-		for _, path := range []string{goalstates.KubeletAPIServerCACertPath, "var/lib/kubelet/pki/kubelet-client-current.pem"} {
-			if err := os.MkdirAll(filepath.Dir(root.Path(path)), 0700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(root.Path(path), []byte(slot), 0600); err != nil {
-				t.Fatal(err)
-			}
-		}
 	}
 	state := &State{ActiveMachine: "kube1", Isolation: isolation.ModeNSpawn}
 	node := &corev1.Node{}
@@ -120,6 +110,111 @@ func TestACLHostConvergence(t *testing.T) {
 	}
 }
 
+func aclWorkerFixture(t *testing.T) func(string) isolation.NodeRoot {
+	t.Helper()
+	base := t.TempDir()
+	root := func(slot string) isolation.NodeRoot { return nspawn.RootAt(slot, filepath.Join(base, slot)) }
+	for _, slot := range []string{"kube1", "kube2"} {
+		for _, name := range []string{goalstates.KubeletAPIServerCACertPath, "var/lib/kubelet/pki/kubelet-client-current.pem"} {
+			path := root(slot).Path(name)
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(slot), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	return root
+}
+
+func TestACLHandoffVerification(t *testing.T) {
+	t.Parallel()
+	const live = "LoadState=loaded\nMainPID=42\nNeedDaemonReload=no\nBindReadOnlyPaths=/etc/foo:/etc/bar:rbind new:rbind"
+	const stopped = "LoadState=loaded\nMainPID=0\nNeedDaemonReload=no\nBindReadOnlyPaths=new"
+	const stale = "LoadState=loaded\nMainPID=0\nNeedDaemonReload=no\nBindReadOnlyPaths=old:rbind"
+	for _, tc := range []struct {
+		name, first, after                     string
+		oldMount, pending, reloadFails, retire bool
+	}{
+		{name: "verified running process", first: live, retire: true},
+		{name: "old live mount", first: live, oldMount: true},
+		{name: "stopped and rebound on reload", first: stale, after: stopped, retire: true},
+		{name: "stale after successful reload", first: stopped, after: stale},
+		{name: "reload failed", first: stopped, reloadFails: true},
+		{name: "manager still needs reload", first: stopped, after: strings.Replace(stopped, "=no", "=yes", 1)},
+		{name: "process appeared on old mount during reload", first: stopped, after: live, oldMount: true},
+		{name: "discovery skipped pending reload", pending: true},
+		{name: "unit lookup failed"},
+		{name: "unit missing", first: "LoadState=not-found\nMainPID=0\nNeedDaemonReload=no"},
+		{name: "conflicting effective mounts", first: live + " old:rbind"},
+		{name: "optional mount", first: stopped, after: strings.Replace(stopped, "=new", "=-new", 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root := aclWorkerFixture(t)
+			var events []string
+			runtime := &recordingRuntime{events: &events, machine: "kube1"}
+			state := &State{ActiveMachine: "kube2", Isolation: isolation.ModeNSpawn, ACLHandoffPending: true}
+			r := newTestRepaveReconciler(t, &fakeMachineClient{}, fakeClient(), &runtime.fakeWorkerRuntime)
+			r.runtime = runtime
+			// The SDK can report success after a discovery failure. Exercise the
+			// production verification and retirement path with that exact result.
+			h := &aclHost{cfg: aclTestConfig(), log: discardLogger(), root: root, apply: func(context.Context, *slog.Logger, *goalstates.NodeStart, aclupdate.Config) error { return nil }}
+			r.acl = h
+			h.stat = func(path string) (os.FileInfo, error) {
+				switch path {
+				case aclConfig(true).ConfigDir + "/reload-pending":
+					if tc.pending {
+						return os.Stat(root("kube2").Path("/"))
+					}
+					return nil, os.ErrNotExist
+				case "/proc/42/root" + aclPKI:
+					if tc.oldMount {
+						return os.Stat(root("kube1").Path(aclPKI))
+					}
+					return os.Stat(root("kube2").Path(aclPKI))
+				case root("kube2").Path(aclPKI):
+					return os.Stat(path)
+				default:
+					t.Fatalf("unexpected stat %s", path)
+					return nil, os.ErrNotExist
+				}
+			}
+			reloaded := false
+			h.systemctl = func(_ context.Context, args ...string) (string, error) {
+				if tc.pending {
+					t.Fatal("bypassed SDK reload marker")
+				}
+				switch args[0] {
+				case "daemon-reload":
+					reloaded = true
+					if tc.reloadFails {
+						return "", errors.New("reload failed")
+					}
+					return "", nil
+				case "show":
+					out := tc.first
+					if reloaded {
+						out = tc.after
+					}
+					if out == "" {
+						return "", errors.New("unit discovery failed")
+					}
+					return strings.NewReplacer("new", root("kube2").Path(aclPKI)+":"+aclPKI, "old", root("kube1").Path(aclPKI)+":"+aclPKI).Replace(out), nil
+				default:
+					t.Fatalf("unexpected systemctl %v", args)
+					return "", nil
+				}
+			}
+			r.finishACLHandoff(t.Context(), state)
+			if reloaded != (tc.after != "" || tc.reloadFails) || state.ACLHandoffPending == tc.retire || slices.Contains(events, "retire") != tc.retire {
+				t.Fatalf("reloaded=%v pending=%v events=%v", reloaded, state.ACLHandoffPending, events)
+			}
+		})
+	}
+}
+
 func TestACLRepaveRecovery(t *testing.T) {
 	t.Parallel()
 	for _, action := range []string{"repair with unanswered request", "block slot reuse", "confirmed deletion"} {
@@ -134,16 +229,7 @@ func TestACLRepaveRecovery(t *testing.T) {
 			if err = store.Save(ctx, &State{ActiveMachine: "kube1", Isolation: isolation.ModeNSpawn, AppliedSettingsVersion: "41"}); err != nil {
 				t.Fatal(err)
 			}
-			root := func(slot string) isolation.NodeRoot { return nspawn.RootAt(slot, filepath.Join(base, slot)) }
-			for _, name := range []string{goalstates.KubeletAPIServerCACertPath, "var/lib/kubelet/pki/kubelet-client-current.pem"} {
-				path := root("kube2").Path(name)
-				if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-					t.Fatal(err)
-				}
-				if err = os.WriteFile(path, []byte("fixture"), 0600); err != nil {
-					t.Fatal(err)
-				}
-			}
+			root := aclWorkerFixture(t)
 			var events []string
 			runtime := &recordingRuntime{events: &events}
 			machines := &fakeMachineClient{machine: &aksmachine.Machine{Goal: aksmachine.GoalState{KubernetesVersion: "1.34.0", SettingsVersion: "42"}}}
@@ -163,6 +249,10 @@ func TestACLRepaveRecovery(t *testing.T) {
 					}
 					return nil
 				}}
+				r.acl.stat = func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }
+				r.acl.systemctl = func(context.Context, ...string) (string, error) {
+					return fmt.Sprintf("LoadState=loaded\nNeedDaemonReload=no\nMainPID=0\nBindReadOnlyPaths=%s:%s", root("kube2").Path(aclPKI), aclPKI), nil
+				}
 				return r
 			}
 			r := newReconciler()
