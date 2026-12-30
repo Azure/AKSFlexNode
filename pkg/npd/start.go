@@ -83,12 +83,11 @@ func (t *startTask) ensureServiceFile() (updated bool, err error) {
 		return false, fmt.Errorf("render npd service template: %w", err)
 	}
 
-	root, err := os.OpenRoot(t.root.Path("/"))
+	root, servicePath, err := utilio.OpenNodePath(t.root, filepath.Join("/etc/systemd/system", systemdUnitNPD))
 	if err != nil {
-		return false, fmt.Errorf("open node rootfs: %w", err)
+		return false, fmt.Errorf("open npd service path: %w", err)
 	}
 	defer root.Close() //nolint:errcheck // read/write result is authoritative
-	servicePath := filepath.Join("etc/systemd/system", systemdUnitNPD)
 
 	file, err := root.OpenFile(servicePath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	switch {

@@ -35,7 +35,7 @@ func TestVersionMatchDoesNotExecuteWorkerBinary(t *testing.T) {
 	if err := utilio.WriteFileInRoot(root, npdStampPath, []byte(fmt.Sprintf("v1\n%x\n", digest)), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if !versionMatchInRoot(root, "v1") || versionMatchInRoot(root, "v2") {
+	if !versionMatchInRoot(root, npdBinaryPath, "v1") || versionMatchInRoot(root, npdBinaryPath, "v2") {
 		t.Fatal("version stamp did not match the installed binary and version")
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
@@ -44,7 +44,7 @@ func TestVersionMatchDoesNotExecuteWorkerBinary(t *testing.T) {
 	if err := utilio.WriteFileInRoot(root, npdBinaryPath, []byte("changed"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if versionMatchInRoot(root, "v1") {
+	if versionMatchInRoot(root, npdBinaryPath, "v1") {
 		t.Fatal("modified worker binary retained a valid stamp")
 	}
 }

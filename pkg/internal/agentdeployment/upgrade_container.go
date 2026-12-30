@@ -509,7 +509,7 @@ func (c *ContainerConvergence) Converge(ctx context.Context) (bool, error) {
 // SyncActiveWorker copies the running agent into the resolved active worker, if present.
 func (c *ContainerConvergence) SyncActiveWorker(machine string) error {
 	destination := c.nspawnBinaryPath(machine)
-	root, err := openWorkerBinaryRoot(destination)
+	root, relative, err := openWorkerBinaryRoot(destination)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -517,7 +517,7 @@ func (c *ContainerConvergence) SyncActiveWorker(machine string) error {
 		return err
 	}
 	defer root.Close() //nolint:errcheck // read result is authoritative
-	if _, err := root.Stat(filepath.Dir(workerBinaryRelativePath)); errors.Is(err, os.ErrNotExist) {
+	if _, err := root.Stat(filepath.Dir(relative)); errors.Is(err, os.ErrNotExist) {
 		return nil
 	} else if err != nil {
 		return err

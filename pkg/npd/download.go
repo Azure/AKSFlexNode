@@ -78,15 +78,21 @@ func Download(log *slog.Logger, cfg *config.Config, root isolation.NodeRoot) pha
 func (t *downloadTask) Name() string { return "download-npd" }
 
 func (t *downloadTask) Do(ctx context.Context) error {
-	root, err := os.OpenRoot(t.root.Path("/"))
+	root, binaryPath, err := utilio.OpenNodePath(t.root, "/"+npdBinaryPath)
 	if err != nil {
-		return fmt.Errorf("open node rootfs: %w", err)
+		return fmt.Errorf("open npd binary path: %w", err)
 	}
 	defer root.Close() //nolint:errcheck // read/write result is authoritative
 
-	if versionMatchInRoot(root, t.version) {
+	if versionMatchInRoot(root, binaryPath, t.version) {
 		return nil // already installed at correct version
 	}
+
+	configRoot, configPath, err := utilio.OpenNodePath(t.root, npdConfigPath)
+	if err != nil {
+		return fmt.Errorf("open npd config path: %w", err)
+	}
+	defer configRoot.Close() //nolint:errcheck // write result is authoritative
 
 	downloadSource, err := constructDownloadSource(t.cfg, t.version)
 	if err != nil {
@@ -101,12 +107,12 @@ func (t *downloadTask) Do(ctx context.Context) error {
 
 		switch tarFile.Name {
 		case "bin/node-problem-detector":
-			if err := utilio.InstallFileInRoot(root, npdBinaryPath, tarFile.Body, 0o755, npdMaxBytes); err != nil { //nolint:gosec // binary must be executable
+			if err := utilio.InstallFileInRoot(root, binaryPath, tarFile.Body, 0o755, npdMaxBytes); err != nil { //nolint:gosec // binary must be executable
 				return fmt.Errorf("install npd binary: %w", err)
 			}
 			installedBinary = true
 		case "config/kernel-monitor.json":
-			if err := utilio.InstallFileInRoot(root, strings.TrimPrefix(npdConfigPath, "/"), tarFile.Body, 0o644, npdMaxBytes); err != nil { //nolint:gosec // config must be readable
+			if err := utilio.InstallFileInRoot(configRoot, configPath, tarFile.Body, 0o644, npdMaxBytes); err != nil { //nolint:gosec // config must be readable
 				return fmt.Errorf("install npd config: %w", err)
 			}
 			installedConfig = true
@@ -118,11 +124,11 @@ func (t *downloadTask) Do(ctx context.Context) error {
 	if !installedBinary || !installedConfig {
 		return fmt.Errorf("npd artifact is missing the binary or config")
 	}
-	digest, err := utilio.SHA256RegularFileInRoot(root, npdBinaryPath, npdMaxBytes)
+	digest, err := utilio.SHA256RegularFileInRoot(root, binaryPath, npdMaxBytes)
 	if err != nil {
 		return fmt.Errorf("hash installed npd binary: %w", err)
 	}
-	return utilio.WriteFileInRoot(root, npdStampPath, []byte(fmt.Sprintf("%s\n%x\n", t.version, digest)), 0o644)
+	return utilio.WriteFileInRoot(root, binaryPath+".version", []byte(fmt.Sprintf("%s\n%x\n", t.version, digest)), 0o644)
 }
 
 func constructDownloadURL(version string) string {
@@ -170,16 +176,16 @@ func Preflight(cfg *config.Config) []preflight.Checker {
 	}
 }
 
-func versionMatchInRoot(root *os.Root, expectedVersion string) bool {
-	info, err := root.Stat(npdBinaryPath)
+func versionMatchInRoot(root *os.Root, binaryPath, expectedVersion string) bool {
+	info, err := root.Stat(binaryPath)
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
 		return false
 	}
-	digest, err := utilio.SHA256RegularFileInRoot(root, npdBinaryPath, npdMaxBytes)
+	digest, err := utilio.SHA256RegularFileInRoot(root, binaryPath, npdMaxBytes)
 	if err != nil {
 		return false
 	}
-	stamp, err := root.OpenFile(npdStampPath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	stamp, err := root.OpenFile(binaryPath+".version", os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return false
 	}

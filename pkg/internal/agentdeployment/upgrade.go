@@ -457,12 +457,12 @@ func filesHaveEqualWorkerSHA256(hostPath, workerPath string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	root, err := openWorkerBinaryRoot(workerPath)
+	root, relative, err := openWorkerBinaryRoot(workerPath)
 	if err != nil {
 		return false, err
 	}
 	defer root.Close() //nolint:errcheck // read result is authoritative
-	workerDigest, err := utilio.SHA256RegularFileInRoot(root, workerBinaryRelativePath, upgradeMaxBinaryBytes)
+	workerDigest, err := utilio.SHA256RegularFileInRoot(root, relative, upgradeMaxBinaryBytes)
 	return hostDigest == workerDigest, err
 }
 

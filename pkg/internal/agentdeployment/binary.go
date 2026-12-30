@@ -232,16 +232,16 @@ func copyExecutable(sourcePath, targetPath string) (err error) {
 
 const workerBinaryRelativePath = "usr/local/bin/aks-flex-node"
 
-func openWorkerBinaryRoot(targetPath string) (*os.Root, error) {
+func openWorkerBinaryRoot(targetPath string) (*os.Root, string, error) {
 	rootPath, ok := strings.CutSuffix(filepath.Clean(targetPath), "/"+workerBinaryRelativePath)
 	if !ok || !filepath.IsAbs(rootPath) || rootPath == "/" {
-		return nil, fmt.Errorf("invalid worker binary path %q", targetPath)
+		return nil, "", fmt.Errorf("invalid worker binary path %q", targetPath)
 	}
-	return os.OpenRoot(rootPath)
+	return utilio.OpenNodePath(isolation.DirRoot{Dir: rootPath}, "/"+workerBinaryRelativePath)
 }
 
 func copyWorkerExecutable(sourcePath, targetPath string) error {
-	root, err := openWorkerBinaryRoot(targetPath)
+	root, relative, err := openWorkerBinaryRoot(targetPath)
 	if err != nil {
 		return err
 	}
@@ -251,7 +251,7 @@ func copyWorkerExecutable(sourcePath, targetPath string) error {
 		return err
 	}
 	defer source.Close() //nolint:errcheck // copy result is authoritative
-	return utilio.InstallFileInRoot(root, workerBinaryRelativePath, source, upgradeBinaryMode, upgradeMaxBinaryBytes)
+	return utilio.InstallFileInRoot(root, relative, source, upgradeBinaryMode, upgradeMaxBinaryBytes)
 }
 
 func replaceSymlink(linkPath, targetPath string) error {
