@@ -79,13 +79,12 @@ func aclGoal(cfg *config.Config, root isolation.NodeRoot) (*goalstates.NodeStart
 // Run under the existing lifecycle lock after startup/upgrade judgment. A
 // failed optional service must not fail a join or trigger agent rollback.
 type aclHost struct {
-	cfg          *config.Config
-	log          *slog.Logger
-	apply        func(context.Context, *slog.Logger, *goalstates.NodeStart, aclupdate.Config) error
-	root         func(string) isolation.NodeRoot
-	lastSlot     string
-	next         time.Time
-	retryHandoff bool
+	cfg      *config.Config
+	log      *slog.Logger
+	apply    func(context.Context, *slog.Logger, *goalstates.NodeStart, aclupdate.Config) error
+	root     func(string) isolation.NodeRoot
+	lastSlot string
+	next     time.Time
 }
 
 func newACLHost(cfg *config.Config, log *slog.Logger) *aclHost {
@@ -116,10 +115,19 @@ func applyACLConfig(ctx context.Context, log *slog.Logger, gs *goalstates.NodeSt
 		return fmt.Errorf("get Trident PID: %w", err)
 	}
 	pid, err := strconv.Atoi(strings.TrimSpace(out))
-	if err != nil || pid <= 1 {
+	if err != nil || pid < 0 || pid == 1 {
 		return fmt.Errorf("no active Trident process")
 	}
 	const pki = "/var/lib/kubelet/pki"
+	if pid == 0 {
+		// No process holds the old mount. Confirm the next start cannot
+		// bind it either, even if unit discovery skipped configuration.
+		data, err := os.ReadFile(goalstates.SystemdSystemDir + "/trident-acl-agent.service.d/" + cfg.DropInName)
+		if err != nil || !strings.Contains(string(data), "\nBindReadOnlyPaths="+gs.Root().Path(pki)+":"+pki+"\n") {
+			return fmt.Errorf("cannot confirm Trident's next PKI binding")
+		}
+		return nil
+	}
 	dir, err := os.Stat(gs.Root().Path(pki))
 	if err != nil {
 		return fmt.Errorf("stat worker PKI: %w", err)

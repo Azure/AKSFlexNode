@@ -167,8 +167,21 @@ func TestACLRepaveRecovery(t *testing.T) {
 			}
 			r := newReconciler()
 			result, err := r.ReconcileRepave(ctx, repaveByNode)
-			if err != nil || result.RequeueAfter != aclRetry || machines.status.ProvisioningState != aksmachine.ProvisioningStateSucceeded || !slices.Equal(events, []string{"stop", "network", "start", "rebind"}) {
+			if err != nil || result.RequeueAfter != 0 || machines.status.ProvisioningState != aksmachine.ProvisioningStateSucceeded || !slices.Equal(events, []string{"stop", "network", "start", "rebind"}) {
 				t.Fatalf("first pass: %v %v %v", events, result, err)
+			}
+			select {
+			case retry := <-r.machineEvents:
+				if retry.Object != repaveByACL {
+					t.Fatal("expected a local retry")
+				}
+				r.machines = nil // No ARM read or status patch during a local retry.
+				result, err = r.ReconcileRepave(ctx, retry.Object)
+				if err != nil || result.RequeueAfter != aclRetry {
+					t.Fatalf("retry: %+v %v", result, err)
+				}
+			default:
+				t.Fatal("no retry queued")
 			}
 			state, err := store.Load(ctx)
 			if err != nil || !state.ACLHandoffPending || state.ActiveMachine != "kube2" {
@@ -188,7 +201,7 @@ func TestACLRepaveRecovery(t *testing.T) {
 				}
 			case "block slot reuse":
 				machines.machine.Goal.SettingsVersion = "43"
-				if err = r.reconcileOnce(ctx); err != nil || !slices.Equal(events, []string{"rebind"}) {
+				if err = r.reconcileOnce(ctx); err != nil || machines.status.ProvisioningState != aksmachine.ProvisioningStateReconciling || !slices.Equal(events, []string{"rebind"}) {
 					t.Fatalf("stopped slot reused: %v %v", events, err)
 				}
 			case "repair with unanswered request":

@@ -35,6 +35,7 @@ const DefaultMachineReconcileInterval = 10 * time.Minute
 const (
 	repaveByAKSMachine = "aks-machine"
 	repaveByNode       = "node-change"
+	repaveByACL        = "acl-handoff"
 )
 
 const (
@@ -87,7 +88,7 @@ type repaveReconciler struct {
 	// machineEvents queues AKS-machine-driven reconciles so cached Node
 	// reads can detect state that existed before the daemon started and then keep
 	// polling for ARM-only machine transitions.
-	machineEvents            chan event.TypedGenericEvent[struct{}]
+	machineEvents            chan event.TypedGenericEvent[string]
 	machineReconcileInterval time.Duration
 }
 
@@ -167,7 +168,7 @@ func newRepaveReconciler(opts repaveReconcilerOptions) (*repaveReconciler, error
 		hub:                      opts.Hub,
 		acl:                      opts.ACL,
 		nodeName:                 opts.NodeName,
-		machineEvents:            make(chan event.TypedGenericEvent[struct{}], 1),
+		machineEvents:            make(chan event.TypedGenericEvent[string], 1),
 		machineReconcileInterval: opts.MachineReconcileInterval,
 	}, nil
 }
@@ -175,7 +176,7 @@ func newRepaveReconciler(opts repaveReconcilerOptions) (*repaveReconciler, error
 func (r *repaveReconciler) SetupController(b *builder.TypedBuilder[daemon.Request]) *builder.TypedBuilder[daemon.Request] {
 	// Seed the first reconcile because Kubernetes watches only report future Node
 	// events; this also starts the fallback AKS-machine poll loop.
-	r.machineEvents <- event.TypedGenericEvent[struct{}]{}
+	r.machineEvents <- event.TypedGenericEvent[string]{Object: repaveByAKSMachine}
 
 	return b.Watches(
 		&corev1.Node{},
@@ -196,11 +197,27 @@ func (r *repaveReconciler) SetupController(b *builder.TypedBuilder[daemon.Reques
 }
 
 func (r *repaveReconciler) ReconcileRepave(ctx context.Context, source string) (reconcile.Result, error) {
+	if source == repaveByACL {
+		// A local repair must not shorten the jittered ARM poll interval.
+		state, err := r.state.Load(ctx)
+		if err != nil || state == nil || !state.ACLHandoffPending {
+			return reconcile.Result{}, err
+		}
+		node, err := r.nodeSnapshot(ctx)
+		if err != nil || (node.node != nil && hasDeletionSignal(node.node.Spec.Taints)) {
+			return reconcile.Result{}, err
+		}
+		r.finishACLHandoff(ctx, state)
+		if state.ACLHandoffPending {
+			return reconcile.Result{RequeueAfter: aclRetry}, nil
+		}
+		if node.node != nil {
+			return reconcile.Result{}, nil
+		}
+		// A second repave may have been waiting for the slot.
+	}
 	if err := r.reconcileOnce(ctx); err != nil {
 		return reconcile.Result{}, err
-	}
-	if r.acl != nil && r.acl.retryHandoff {
-		return reconcile.Result{RequeueAfter: aclRetry}, nil
 	}
 	if source == repaveByAKSMachine {
 		return reconcile.Result{RequeueAfter: r.machineReconcileInterval + machineReconcileJitter(r.machineReconcileInterval)}, nil
@@ -223,7 +240,7 @@ func (r *repaveReconciler) reconcileOnce(ctx context.Context) error {
 	// changes. A transient ARM outage must not prevent local convergence.
 	if nodeSnap.node == nil || !hasDeletionSignal(nodeSnap.node.Spec.Taints) {
 		if state != nil && state.ACLHandoffPending {
-			r.finishACLHandoff(ctx, state)
+			r.tryACLHandoff(ctx, state)
 		} else if nodeSnap.node != nil {
 			r.acl.reconcile(ctx, state, nodeSnap.node)
 		}
@@ -251,7 +268,9 @@ func (r *repaveReconciler) reconcileOnce(ctx context.Context) error {
 	case decisionApplyGoalState:
 		if state != nil && state.ACLHandoffPending {
 			// The next repave would overwrite the stopped slot's credentials.
-			return nil
+			const reason = "waiting for Trident to release the previous worker's credentials before repave"
+			r.log.Warn(reason)
+			return r.patchStatus(ctx, aksmachine.ProvisioningStateReconciling, state.AppliedSettingsVersion, reason)
 		}
 		return r.applyGoalState(ctx, state, decision.Goal)
 	case decisionResetDelete:
@@ -407,7 +426,7 @@ func (r *repaveReconciler) executeGoalState(ctx context.Context, goal aksmachine
 	// Persist the handoff with the slot switch, including across a crash before
 	// the first reload. The new worker can serve while cleanup is pending.
 	if next.ACLHandoffPending {
-		r.finishACLHandoff(ctx, next)
+		r.tryACLHandoff(ctx, next)
 		return next, nil
 	}
 	r.acl.reconcile(ctx, next, nil)
@@ -417,20 +436,30 @@ func (r *repaveReconciler) executeGoalState(ctx context.Context, goal aksmachine
 	return next, nil
 }
 
+func (r *repaveReconciler) tryACLHandoff(ctx context.Context, state *State) {
+	r.finishACLHandoff(ctx, state)
+	if state.ACLHandoffPending {
+		select {
+		case r.machineEvents <- event.TypedGenericEvent[string]{Object: repaveByACL}:
+		default: // A retry is already queued.
+		}
+	}
+}
+
 func (r *repaveReconciler) finishACLHandoff(ctx context.Context, state *State) {
-	if r.acl == nil || state.Isolation != isolation.ModeNSpawn || !validActiveMachine(state.ActiveMachine) {
-		r.log.Error("Cannot recover ACL handoff without an active ACL nspawn worker")
-		return
-	}
-	r.acl.retryHandoff = true
-	if !r.acl.reconcile(ctx, state, nil) {
-		return
-	}
-	previous := goalstates.AlternateMachine(state.ActiveMachine)
-	input := agentruntime.Inputs{Previous: &agentruntime.Node{Slot: previous}}
-	if err := r.runtime.Retire(r.log, input).Do(ctx); err != nil {
-		r.log.Error("Failed to retire stopped ACL worker; will retry", "worker", previous, "error", err)
-		return
+	if r.acl == nil || state.Isolation != isolation.ModeNSpawn {
+		r.log.Warn("Dropping obsolete ACL handoff on a non-ACL or non-nspawn worker")
+	} else {
+		if !r.acl.reconcile(ctx, state, nil) {
+			return
+		}
+		previous := goalstates.AlternateMachine(state.ActiveMachine)
+		input := agentruntime.Inputs{Previous: &agentruntime.Node{Slot: previous}}
+		if err := r.runtime.Retire(r.log, input).Do(ctx); err != nil {
+			r.log.Error("Failed to retire stopped ACL worker; will retry", "worker", previous, "error", err)
+			return
+		}
+		r.log.Info("Retired stopped ACL worker", "worker", state.ActiveMachine, "retired", previous)
 	}
 	completed := *state
 	completed.ACLHandoffPending = false
@@ -439,8 +468,6 @@ func (r *repaveReconciler) finishACLHandoff(ctx context.Context, state *State) {
 		return
 	}
 	*state = completed
-	r.acl.retryHandoff = false
-	r.log.Info("Completed ACL worker handoff", "worker", state.ActiveMachine, "retired", previous)
 }
 
 func (r *repaveReconciler) resetDelete(ctx context.Context) error {
@@ -535,8 +562,8 @@ func machineReconcileJitter(interval time.Duration) time.Duration {
 	return time.Duration(jitter.Int64())
 }
 
-func (r *repaveReconciler) mapMachineEvent(context.Context, struct{}) []daemon.Request {
-	return []daemon.Request{daemon.NewRepaveRequest(repaveByAKSMachine)}
+func (r *repaveReconciler) mapMachineEvent(_ context.Context, trigger string) []daemon.Request {
+	return []daemon.Request{daemon.NewRepaveRequest(trigger)}
 }
 
 func (r *repaveReconciler) mapNode(_ context.Context, obj client.Object) []daemon.Request {
