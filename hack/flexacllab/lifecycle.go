@@ -221,26 +221,27 @@ func (l *lab) repave() (result error) {
 	version, _, _ = strings.Cut(strings.TrimPrefix(version, "v"), "+")
 	settings := "repave-" + randomID(6)
 	var restore func() error
+	var faultFile string
 	if l.ACLUpdates {
 		if err = l.checkTrident(); err != nil {
 			return err
 		}
 		// Leave the current invocation running. Only the attempt to rebind
 		// the new worker will hit this failure, and systemd won't retry it.
-		file := "/run/systemd/system/trident-acl-agent.service.d/flexacllab-" + randomID(6) + ".conf"
+		faultFile = "/run/systemd/system/trident-acl-agent.service.d/zzz-flexacllab-" + randomID(6) + ".conf"
 		restore = func() error {
 			cleanup := *l
 			ctx, cancel := context.WithTimeout(context.WithoutCancel(l.ctx), 2*time.Minute)
 			defer cancel()
 			cleanup.ctx = ctx
-			return cleanup.onHost("rm -f " + file + "\nsystemctl daemon-reload")
+			return cleanup.onHost("rm -f " + faultFile + "\nsystemctl daemon-reload")
 		}
 		defer func() {
 			if restore != nil {
 				result = errors.Join(result, restore())
 			}
 		}()
-		if err = l.put("local", file, strings.NewReader("[Service]\nRestart=no\nExecStartPre=/usr/bin/false\n")); err != nil {
+		if err = l.put("local", faultFile, strings.NewReader("[Service]\nRestart=no\nExecStartPre=/usr/bin/false\n")); err != nil {
 			return err
 		}
 		if err = l.onHost("systemctl daemon-reload"); err != nil {
@@ -269,9 +270,31 @@ test "$(systemctl show systemd-nspawn@` + old + ` -p ActiveState --value)" = ina
 		if err = l.writeUpdate(current, "", "{}", ""); err != nil {
 			return err
 		}
+		// A skipped start succeeds without a PID. Override the effective
+		// binding while leaving Flex's own on-disk drop-in correct.
+		stale := "[Unit]\nConditionPathExists=/run/flexacllab-missing-" + randomID(6) + "\n[Service]\nBindReadOnlyPaths=\nBindReadOnlyPaths=/var/lib/machines/" + old + "/var/lib/kubelet/pki:/var/lib/kubelet/pki\n"
+		if err = l.put("local", faultFile, strings.NewReader(stale)); err != nil {
+			return err
+		}
+		if err = l.onHost("systemctl daemon-reload"); err != nil {
+			return err
+		}
 		if err = l.restartAgent(); err != nil {
 			return err
 		}
+		if err = l.wait(3*time.Minute, func() error {
+			return l.onHost(`unit=trident-acl-agent.service
+id=$(systemctl show aks-flex-node-agent -p InvocationID --value)
+journalctl -b --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$id" | grep -qF "systemd has not loaded the active worker's Trident PKI binding"
+test ! -e /etc/aks-flex-node/trident-acl-agent/reload-pending
+test "$(systemctl show "$unit" -p MainPID --value)" = 0
+systemctl show "$unit" -p BindReadOnlyPaths --value | grep -qF '/var/lib/machines/` + old + `/var/lib/kubelet/pki:/var/lib/kubelet/pki'
+jq -e '.aclHandoffPending' /etc/aks-flex-node/daemon-state.json >/dev/null
+test -L /var/lib/machines/` + old + `/var/lib/kubelet/pki/kubelet-client-current.pem`)
+		}); err != nil {
+			return fmt.Errorf("verify stale systemd binding holds old worker PKI: %w", err)
+		}
+		l.row("Stopped Trident with stale binding", "Previous PKI retained")
 		if err = restore(); err != nil {
 			return err
 		}
