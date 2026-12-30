@@ -199,6 +199,9 @@ func (r *repaveReconciler) ReconcileRepave(ctx context.Context, source string) (
 	if err := r.reconcileOnce(ctx); err != nil {
 		return reconcile.Result{}, err
 	}
+	if r.acl != nil && r.acl.retryHandoff {
+		return reconcile.Result{RequeueAfter: aclRetry}, nil
+	}
 	if source == repaveByAKSMachine {
 		return reconcile.Result{RequeueAfter: r.machineReconcileInterval + machineReconcileJitter(r.machineReconcileInterval)}, nil
 	}
@@ -218,8 +221,12 @@ func (r *repaveReconciler) reconcileOnce(ctx context.Context) error {
 	}
 	// The startup gate and lifecycle lock serialize these passes with worker
 	// changes. A transient ARM outage must not prevent local convergence.
-	if nodeSnap.node != nil && !hasDeletionSignal(nodeSnap.node.Spec.Taints) {
-		r.acl.reconcile(ctx, state, nodeSnap.node)
+	if nodeSnap.node == nil || !hasDeletionSignal(nodeSnap.node.Spec.Taints) {
+		if state != nil && state.ACLHandoffPending {
+			r.finishACLHandoff(ctx, state)
+		} else if nodeSnap.node != nil {
+			r.acl.reconcile(ctx, state, nodeSnap.node)
+		}
 	}
 	machineSnap, err := r.machineSnapshot(ctx)
 	if err != nil {
@@ -242,6 +249,10 @@ func (r *repaveReconciler) reconcileOnce(ctx context.Context) error {
 		r.reconcileHub(ctx, machineSnap, nodeSnap, state)
 		return err
 	case decisionApplyGoalState:
+		if state != nil && state.ACLHandoffPending {
+			// The next repave would overwrite the stopped slot's credentials.
+			return nil
+		}
 		return r.applyGoalState(ctx, state, decision.Goal)
 	case decisionResetDelete:
 		// The deletion taint plus confirmed Machine absence is final. An
@@ -359,6 +370,7 @@ func (r *repaveReconciler) executeGoalState(ctx context.Context, goal aksmachine
 	}
 	next := nextAppliedState(active.State, goal, &activeMachine{Name: newMachine})
 	next.Isolation = cfg.Bootstrap.Isolation
+	next.ACLHandoffPending = r.acl != nil && aclEligible(r.cfg)
 	if next.Isolation == isolation.ModeNone || next.Isolation == isolation.ModeContainer {
 		if resolved.AgentConfig == nil || previous.Config == nil {
 			return nil, fmt.Errorf("%s repave requires applied and target runtime configurations", next.Isolation)
@@ -392,12 +404,43 @@ func (r *repaveReconciler) executeGoalState(ctx context.Context, goal aksmachine
 	if err := phases.Serial(r.log, tasks...).Do(ctx); err != nil {
 		return nil, fmt.Errorf("apply machine goal state: %w", err)
 	}
-	// Switch Trident to the newly committed worker before retiring the old PKI.
+	// Persist the handoff with the slot switch, including across a crash before
+	// the first reload. The new worker can serve while cleanup is pending.
+	if next.ACLHandoffPending {
+		r.finishACLHandoff(ctx, next)
+		return next, nil
+	}
 	r.acl.reconcile(ctx, next, nil)
 	if err := r.runtime.Retire(r.log, input).Do(ctx); err != nil {
 		return nil, fmt.Errorf("retire previous worker: %w", err)
 	}
 	return next, nil
+}
+
+func (r *repaveReconciler) finishACLHandoff(ctx context.Context, state *State) {
+	if r.acl == nil || state.Isolation != isolation.ModeNSpawn || !validActiveMachine(state.ActiveMachine) {
+		r.log.Error("Cannot recover ACL handoff without an active ACL nspawn worker")
+		return
+	}
+	r.acl.retryHandoff = true
+	if !r.acl.reconcile(ctx, state, nil) {
+		return
+	}
+	previous := goalstates.AlternateMachine(state.ActiveMachine)
+	input := agentruntime.Inputs{Previous: &agentruntime.Node{Slot: previous}}
+	if err := r.runtime.Retire(r.log, input).Do(ctx); err != nil {
+		r.log.Error("Failed to retire stopped ACL worker; will retry", "worker", previous, "error", err)
+		return
+	}
+	completed := *state
+	completed.ACLHandoffPending = false
+	if err := r.state.Save(ctx, &completed); err != nil {
+		r.log.Error("Failed to record ACL handoff completion; will retry", "error", err)
+		return
+	}
+	*state = completed
+	r.acl.retryHandoff = false
+	r.log.Info("Completed ACL worker handoff", "worker", state.ActiveMachine, "retired", previous)
 }
 
 func (r *repaveReconciler) resetDelete(ctx context.Context) error {

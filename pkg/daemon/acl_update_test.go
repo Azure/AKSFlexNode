@@ -120,6 +120,94 @@ func TestACLHostConvergence(t *testing.T) {
 	}
 }
 
+func TestACLRepaveRecovery(t *testing.T) {
+	t.Parallel()
+	for _, action := range []string{"repair with unanswered request", "block slot reuse", "confirmed deletion"} {
+		t.Run(action, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			base := t.TempDir()
+			store, err := newFileStateStore(filepath.Join(base, "state.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = store.Save(ctx, &State{ActiveMachine: "kube1", Isolation: isolation.ModeNSpawn, AppliedSettingsVersion: "41"}); err != nil {
+				t.Fatal(err)
+			}
+			root := func(slot string) isolation.NodeRoot { return nspawn.RootAt(slot, filepath.Join(base, slot)) }
+			for _, name := range []string{goalstates.KubeletAPIServerCACertPath, "var/lib/kubelet/pki/kubelet-client-current.pem"} {
+				path := root("kube2").Path(name)
+				if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err = os.WriteFile(path, []byte("fixture"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var events []string
+			runtime := &recordingRuntime{events: &events}
+			machines := &fakeMachineClient{machine: &aksmachine.Machine{Goal: aksmachine.GoalState{KubernetesVersion: "1.34.0", SettingsVersion: "42"}}}
+			fail := true
+			newReconciler := func() *repaveReconciler {
+				r := newTestRepaveReconciler(t, machines, fakeClient(), &runtime.fakeWorkerRuntime)
+				r.cfg = aclTestConfig()
+				r.state = store
+				r.runtime = runtime
+				r.acl = &aclHost{cfg: r.cfg, log: r.log, root: root, apply: func(_ context.Context, _ *slog.Logger, gs *goalstates.NodeStart, _ aclupdate.Config) error {
+					if gs.MachineName != "kube2" {
+						t.Fatal("wrong slot")
+					}
+					events = append(events, "rebind")
+					if fail {
+						return errors.New("systemd unavailable")
+					}
+					return nil
+				}}
+				return r
+			}
+			r := newReconciler()
+			result, err := r.ReconcileRepave(ctx, repaveByNode)
+			if err != nil || result.RequeueAfter != aclRetry || machines.status.ProvisioningState != aksmachine.ProvisioningStateSucceeded || !slices.Equal(events, []string{"stop", "network", "start", "rebind"}) {
+				t.Fatalf("first pass: %v %v %v", events, result, err)
+			}
+			state, err := store.Load(ctx)
+			if err != nil || !state.ACLHandoffPending || state.ActiveMachine != "kube2" {
+				t.Fatalf("missing durable handoff: %v", err)
+			}
+			// Reconstruct the daemon using only the saved worker state.
+			r = newReconciler()
+			events = nil
+			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node1", Annotations: map[string]string{aclPrefix + "/update-request": "{}"}}}
+			switch action {
+			case "confirmed deletion":
+				node.Spec.Taints = []corev1.Taint{deletionTaint()}
+				machines.notFound = true
+				r.client = fakeClient(node)
+				if err = r.reconcileOnce(ctx); err != nil || !runtime.reset || !runtime.stopped || len(events) != 0 {
+					t.Fatalf("deletion blocked: %v %v", events, err)
+				}
+			case "block slot reuse":
+				machines.machine.Goal.SettingsVersion = "43"
+				if err = r.reconcileOnce(ctx); err != nil || !slices.Equal(events, []string{"rebind"}) {
+					t.Fatalf("stopped slot reused: %v %v", events, err)
+				}
+			case "repair with unanswered request":
+				fail = false
+				r.client = fakeClient(node)
+				for range 2 {
+					if err = r.reconcileOnce(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
+				state, err = store.Load(ctx)
+				if err != nil || state.ACLHandoffPending || !slices.Equal(events, []string{"rebind", "retire"}) {
+					t.Fatalf("recovery: %v %v", events, err)
+				}
+			}
+		})
+	}
+}
+
 func TestACLMaintenance(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/Azure/AKSFlexNode/pkg/config"
+	"github.com/Azure/AKSFlexNode/pkg/utils/utilexec"
 	"github.com/Azure/unbounded/api/machina/v1alpha3"
 	"github.com/Azure/unbounded/pkg/agent/aclupdate"
 	"github.com/Azure/unbounded/pkg/agent/daemon"
@@ -77,12 +79,13 @@ func aclGoal(cfg *config.Config, root isolation.NodeRoot) (*goalstates.NodeStart
 // Run under the existing lifecycle lock after startup/upgrade judgment. A
 // failed optional service must not fail a join or trigger agent rollback.
 type aclHost struct {
-	cfg      *config.Config
-	log      *slog.Logger
-	apply    func(context.Context, *slog.Logger, *goalstates.NodeStart, aclupdate.Config) error
-	root     func(string) isolation.NodeRoot
-	lastSlot string
-	next     time.Time
+	cfg          *config.Config
+	log          *slog.Logger
+	apply        func(context.Context, *slog.Logger, *goalstates.NodeStart, aclupdate.Config) error
+	root         func(string) isolation.NodeRoot
+	lastSlot     string
+	next         time.Time
+	retryHandoff bool
 }
 
 func newACLHost(cfg *config.Config, log *slog.Logger) *aclHost {
@@ -93,22 +96,57 @@ func newACLHost(cfg *config.Config, log *slog.Logger) *aclHost {
 	if !isACL {
 		return nil
 	}
-	return &aclHost{cfg: cfg, log: log, apply: aclupdate.Reconcile, root: func(slot string) isolation.NodeRoot { return nspawn.Root(slot) }}
+	return &aclHost{cfg: cfg, log: log, apply: applyACLConfig, root: func(slot string) isolation.NodeRoot { return nspawn.Root(slot) }}
 }
 
-func (h *aclHost) reconcile(ctx context.Context, state *State, node *corev1.Node) {
+func applyACLConfig(ctx context.Context, log *slog.Logger, gs *goalstates.NodeStart, cfg aclupdate.Config) error {
+	if err := aclupdate.Reconcile(ctx, log, gs, cfg); err != nil || !cfg.Enabled {
+		return err
+	}
+	// The shared reconciler also returns nil when unit discovery fails. An
+	// unmanaged host has no binding to protect; otherwise verify the live
+	// mount rather than trusting a drop-in written before a failed restart.
+	if _, err := os.Lstat(goalstates.SystemdSystemDir + "/trident-acl-agent.service.d/" + cfg.DropInName); os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	out, err := utilexec.OutputCmd(ctx, log, "systemctl", "show", "--property", "MainPID", "--value", "trident-acl-agent.service")
+	if err != nil {
+		return fmt.Errorf("get Trident PID: %w", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(out))
+	if err != nil || pid <= 1 {
+		return fmt.Errorf("no active Trident process")
+	}
+	const pki = "/var/lib/kubelet/pki"
+	dir, err := os.Stat(gs.Root().Path(pki))
+	if err != nil {
+		return fmt.Errorf("stat worker PKI: %w", err)
+	}
+	mounted, err := os.Stat(fmt.Sprintf("/proc/%d/root%s", pid, pki))
+	if err != nil {
+		return fmt.Errorf("stat Trident PKI: %w", err)
+	}
+	if !os.SameFile(dir, mounted) {
+		return fmt.Errorf("unexpected Trident binding: active worker PKI not mounted")
+	}
+	return nil
+}
+
+func (h *aclHost) reconcile(ctx context.Context, state *State, node *corev1.Node) bool {
 	if h == nil || state == nil || !validActiveMachine(state.ActiveMachine) {
-		return
+		return false
 	}
 	slot := state.ActiveMachine
 	if slot == h.lastSlot && time.Now().Before(h.next) {
-		return
+		return false
 	}
 	enabled := aclEligible(h.cfg) && (state.Isolation == "" || state.Isolation == isolation.ModeNSpawn)
-	// Don't restart or reconfigure Trident while it is servicing a request.
-	// Enrollment must complete before the orchestrator starts writing.
-	if node != nil && aclBusy(node.Annotations) {
-		return
+	// An unanswered request on the replacement Node must not deadlock the
+	// repair of the very credentials needed to process it.
+	if !state.ACLHandoffPending && node != nil && aclBusy(node.Annotations) {
+		return false
 	}
 	h.lastSlot = slot
 	h.next = time.Now().Add(aclRetry)
@@ -118,16 +156,17 @@ func (h *aclHost) reconcile(ctx context.Context, state *State, node *corev1.Node
 		gs, err = aclGoal(h.cfg, h.root(slot))
 		if err != nil {
 			h.log.Warn("Cannot prepare Trident configuration", "error", err)
-			return
+			return false
 		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	if err := h.apply(ctx, h.log, gs, aclConfig(enabled)); err != nil {
 		h.log.Error("Failed to reconcile trident-acl-agent; will retry", "error", err)
-		return
+		return false
 	}
 	h.next = time.Now().Add(time.Minute)
+	return true
 }
 
 // Decode only correlation and phase fields. Request URLs and status messages

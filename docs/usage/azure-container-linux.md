@@ -166,6 +166,14 @@ settings with `systemctl cat trident-acl-agent` and verify the service is active
 before enrollment. A worker created before this support obtains the read-only
 `/run/unbounded/host/machine-id` mount on its next nspawn start.
 
+During repave, the new worker can serve while Trident switches to its PKI.
+If the switch fails, `aclHandoffPending` in `daemon-state.json` stays true.
+The daemon retries automatically, including after restart and when the new
+Node already has a request. It retains the stopped worker until it verifies
+the live PKI mount, then retires that slot and clears the flag. Another
+repave waits for cleanup. If the flag persists, inspect the Flex daemon and
+Trident service journals. Confirmed ARM Machine deletion still resets both slots.
+
 The orchestrator selects the image, stages it, cordons or taints and drains
 the Node before finalizing, and owns the decision to return it to service or
 request rollback. `acl.azure.com/update-status` success for finalize or rollback
