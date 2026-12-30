@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -31,6 +32,13 @@ func selectGroups(requested []string) ([]string, error) {
 func (l *lab) lifecycleLab() error {
 	if l.Environment != "local" || l.Mode != "container" {
 		return errors.New("lifecycle requires a disposable local container lab")
+	}
+	return l.localTestLab()
+}
+
+func (l *lab) localTestLab() error {
+	if l.Environment != "local" {
+		return errors.New("requires a disposable local kind lab")
 	}
 	if ok, err := l.kindExists(); err != nil || !ok {
 		return errors.New("cannot verify the lab's kind control plane")
@@ -72,6 +80,16 @@ func (l *lab) lifecycle(requested []string) error {
 	if err = l.lifecycleLab(); err != nil {
 		return fmt.Errorf("lifecycle prerequisites: %w; after an interrupted upgrade, use upgrade local with the original source", err)
 	}
+	// An owner may opt in after upgrading an older installation. Preserve the
+	// live setting across a reset and rejoin, even on labs predating the flag.
+	optedIn, err := l.remote("local", `sudo -n jq -r '.agent.enableACLUpdates // false' /etc/aks-flex-node/config.json`)
+	if err != nil || (optedIn != "true" && optedIn != "false") {
+		return errors.New("cannot read ACL update opt-in before lifecycle test")
+	}
+	if l.ACLUpdates && optedIn != "true" {
+		return errors.New("lab opted in but installed configuration did not enable ACL updates")
+	}
+	l.ACLUpdates = optedIn == "true"
 	ref, err := l.localImage()
 	if err != nil {
 		return err
@@ -175,6 +193,11 @@ test "$(machinectl show "$slot" -p State --value)" = running`)
 	if err != nil {
 		return fmt.Errorf("check active worker and bootstrap input cleanup: %w", err)
 	}
+	if l.ACLUpdates {
+		if err = l.checkTrident(); err != nil {
+			return fmt.Errorf("check active slot after worker change: %w", err)
+		}
+	}
 	return l.smoke("local")
 }
 
@@ -182,7 +205,7 @@ func (l *lab) uid() (string, error) {
 	return l.kubectl("get", "node", l.node("local"), "-o", "jsonpath={.metadata.uid}")
 }
 
-func (l *lab) repave() error {
+func (l *lab) repave() (result error) {
 	old, err := l.slot()
 	if err != nil {
 		return err
@@ -197,11 +220,100 @@ func (l *lab) repave() error {
 	}
 	version, _, _ = strings.Cut(strings.TrimPrefix(version, "v"), "+")
 	settings := "repave-" + randomID(6)
+	var restore func() error
+	var faultFile string
+	if l.ACLUpdates {
+		if err = l.checkTrident(); err != nil {
+			return err
+		}
+		// Leave the current invocation running. Only the attempt to rebind
+		// the new worker will hit this failure, and systemd won't retry it.
+		faultFile = "/run/systemd/system/trident-acl-agent.service.d/zzz-flexacllab-" + randomID(6) + ".conf"
+		restore = func() error {
+			cleanup := *l
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(l.ctx), 2*time.Minute)
+			defer cancel()
+			cleanup.ctx = ctx
+			return cleanup.onHost("rm -f " + faultFile + "\nsystemctl daemon-reload")
+		}
+		defer func() {
+			if restore != nil {
+				result = errors.Join(result, restore())
+			}
+		}()
+		if err = l.put("local", faultFile, strings.NewReader("[Service]\nRestart=no\nExecStartPre=/usr/bin/false\n")); err != nil {
+			return err
+		}
+		if err = l.onHost("systemctl daemon-reload"); err != nil {
+			return err
+		}
+	}
 	if err = l.setMachine(version, settings); err != nil {
 		return err
 	}
 	if _, err = l.kubectl("delete", "node", l.node("local"), "--timeout=90s"); err != nil {
 		return err
+	}
+	if l.ACLUpdates {
+		if err = l.wait(20*time.Minute, func() error {
+			return l.onHost(`jq -e '.aclHandoffPending and .activeMachine != "` + old + `"' /etc/aks-flex-node/daemon-state.json >/dev/null
+systemctl is-failed --quiet trident-acl-agent
+test -L /var/lib/machines/` + old + `/var/lib/kubelet/pki/kubelet-client-current.pem
+test "$(systemctl show systemd-nspawn@` + old + ` -p ActiveState --value)" = inactive`)
+		}); err != nil {
+			return fmt.Errorf("verify stopped worker retained during failed Trident restart: %w", err)
+		}
+		current, err := l.uid()
+		if err != nil || current == "" || current == uid {
+			return errors.New("missing replacement Node for Trident recovery")
+		}
+		if err = l.writeUpdate(current, "", "{}", ""); err != nil {
+			return err
+		}
+		// A skipped start succeeds without a PID. Override the effective
+		// binding while leaving Flex's own on-disk drop-in correct.
+		stale := "[Unit]\nConditionPathExists=/run/flexacllab-missing-" + randomID(6) + "\n[Service]\nBindReadOnlyPaths=\nBindReadOnlyPaths=/var/lib/machines/" + old + "/var/lib/kubelet/pki:/var/lib/kubelet/pki\n"
+		if err = l.put("local", faultFile, strings.NewReader(stale)); err != nil {
+			return err
+		}
+		if err = l.onHost("systemctl daemon-reload"); err != nil {
+			return err
+		}
+		if err = l.restartAgent(); err != nil {
+			return err
+		}
+		if err = l.wait(3*time.Minute, func() error {
+			return l.onHost(`unit=trident-acl-agent.service
+id=$(systemctl show aks-flex-node-agent -p InvocationID --value)
+journalctl -b --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$id" | grep -qF "systemd has not loaded the active worker's Trident PKI binding"
+test ! -e /etc/aks-flex-node/trident-acl-agent/reload-pending
+test "$(systemctl show "$unit" -p MainPID --value)" = 0
+systemctl show "$unit" -p BindReadOnlyPaths --value | grep -qF '/var/lib/machines/` + old + `/var/lib/kubelet/pki:/var/lib/kubelet/pki'
+jq -e '.aclHandoffPending' /etc/aks-flex-node/daemon-state.json >/dev/null
+test -L /var/lib/machines/` + old + `/var/lib/kubelet/pki/kubelet-client-current.pem`)
+		}); err != nil {
+			return fmt.Errorf("verify stale systemd binding holds old worker PKI: %w", err)
+		}
+		l.row("Stopped Trident with stale binding", "Previous PKI retained")
+		if err = restore(); err != nil {
+			return err
+		}
+		restore = nil
+		// No manual Trident restart. The daemon must recover using durable
+		// state despite a request on the new Node and then retire the old PKI.
+		if err = l.checkTrident(); err != nil {
+			return fmt.Errorf("automatic Trident recovery: %w", err)
+		}
+		if err = l.wait(3*time.Minute, func() error {
+			return l.onHost(`jq -e '.aclHandoffPending != true' /etc/aks-flex-node/daemon-state.json >/dev/null
+test ! -e /var/lib/machines/` + old)
+		}); err != nil {
+			return err
+		}
+		if err = l.writeUpdate(current, "{}", "", ""); err != nil {
+			return err
+		}
+		l.row("Trident rebind after failure", "Recovered across agent restart")
 	}
 	if err = l.wait(20*time.Minute, func() error {
 		current, err := l.slot()
@@ -247,7 +359,12 @@ func (l *lab) nodeReboot() error {
 			return err
 		}
 	}
-	if err = l.operation("local", "NodeReboot", nil, "Complete", ""); err != nil {
+	if l.ACLUpdates {
+		err = l.deferredReboot(slot, leader)
+	} else {
+		err = l.operation("local", "NodeReboot", nil, "Complete", "")
+	}
+	if err != nil {
 		return err
 	}
 	current, err := l.leader(slot)
@@ -261,4 +378,39 @@ func (l *lab) nodeReboot() error {
 		}
 	}
 	return l.ready("local")
+}
+
+// An unanswered request holds a disruptive MachineOperation. Use a payload
+// with no operation or ID so Trident cannot actually service it.
+func (l *lab) deferredReboot(slot, leader string) error {
+	uid, err := l.uid()
+	if err != nil {
+		return err
+	}
+	if err = l.writeUpdate(uid, "", "{}", ""); err != nil {
+		return err
+	}
+	name := "flex-nodereboot-" + randomID(6)
+	if err = l.createOperation("local", name, "NodeReboot", nil); err != nil {
+		return err
+	}
+	if err = l.wait(2*time.Minute, func() error {
+		status, err := l.kubectl("get", "machineoperation", name, "-o", `jsonpath={.status.phase}|{.status.conditions[?(@.type=="Completed")].reason}`)
+		if err != nil {
+			return err
+		}
+		if status != "Pending|WaitingForACLUpdate" {
+			return errors.New("expected a pending NodeReboot waiting on ACL servicing")
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if current, err := l.leader(slot); err != nil || current != leader {
+		return errors.New("worker restarted while OS servicing was unresolved")
+	}
+	if err = l.writeUpdate(uid, "{}", "", ""); err != nil {
+		return err
+	}
+	return l.awaitOperation(name, "NodeReboot", "Complete", "")
 }

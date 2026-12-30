@@ -32,6 +32,7 @@ type state struct {
 	Port                                                   int
 	TunnelMTU                                              int `json:",omitempty"`
 	KindID                                                 string
+	ACLUpdates                                             bool `json:",omitempty"`
 	Agent                                                  selection
 	Expected                                               map[string]string
 	Upgraded                                               map[string]selection `json:",omitempty"`
@@ -39,10 +40,12 @@ type state struct {
 
 type lab struct {
 	state
-	ctx      context.Context
-	dir      string
-	source   string
-	resolved selection
+	ctx                 context.Context
+	dir                 string
+	source              string
+	resolved            selection
+	cosi, targetVersion string
+	rollback, handoff   bool
 	output
 	execute func(*exec.Cmd) ([]byte, error)
 }
@@ -80,6 +83,9 @@ func (l *lab) validate() error {
 	}
 	if l.Environment == "azure" && l.Image != "" {
 		return errors.New("--image supplies a local QEMU disk only")
+	}
+	if l.ACLUpdates && l.Environment != "local" {
+		return errors.New("--acl-updates requires a local kind lab")
 	}
 	if !safeName.MatchString(l.Gallery) || !safeName.MatchString(l.Location) || !regexp.MustCompile(`^\d+\.\d+\.\d+$`).MatchString(l.Build) {
 		return errors.New("expected a gallery name, region and explicit numeric ACL version")
@@ -138,12 +144,16 @@ func command() *cobra.Command {
 		{"status", "Show workers and Kubernetes access"}, {"kubeconfig", "Print only the absolute kubeconfig path"},
 		{"inspect [all|azure|local]", "Inspect workers read-only"}, {"ssh TARGET", "Open an SSH session"}, {"logs TARGET", "Show recent agent and bootstrap journal events"},
 		{"start TARGET", "Start a worker"}, {"stop TARGET", "Stop a worker"}, {"upgrade TARGET", "Activate an agent artifact"},
-		{"test smoke [TARGET] | lifecycle [GROUP...]", "Run smoke or local container lifecycle checks"},
+		{"test smoke [TARGET] | lifecycle [GROUP...] | acl-update", "Run smoke, lifecycle or ACL A/B checks"},
 	} {
 		c := &cobra.Command{Use: spec.use, Short: spec.help, Args: cobra.NoArgs}
 		if c.Name() == "test" {
 			c.Args = cobra.MinimumNArgs(1)
-			c.Long = "Run smoke [all|local|azure] or lifecycle [GROUP...] on a disposable local container lab.\nLifecycle groups (in execution order): " + strings.Join(lifecycleGroups, ", ")
+			c.Long = "Run smoke [all|local|azure], lifecycle [GROUP...] or acl-update [--cosi FILE --target-version VERSION [--handoff] [--rollback]] on a disposable local worker.\nLifecycle groups (in execution order): " + strings.Join(lifecycleGroups, ", ")
+			c.Flags().StringVar(&l.cosi, "cosi", "", "local KVM COSI for a real A/B update")
+			c.Flags().StringVar(&l.targetVersion, "target-version", "", "exact target IMAGE_VERSION")
+			c.Flags().BoolVar(&l.rollback, "rollback", false, "roll back after a successful A/B update")
+			c.Flags().BoolVar(&l.handoff, "handoff", false, "inject a failed stage, then switch request writers before retrying")
 		} else if strings.Contains(c.Use, "TARGET") {
 			c.Args = cobra.ExactArgs(1)
 		}
@@ -154,6 +164,7 @@ func command() *cobra.Command {
 		if c.Name() == "check" || c.Name() == "up" {
 			f.StringVar(&opts.Environment, "environment", "local", "local, azure or hybrid")
 			f.StringVar(&opts.Mode, "agent-mode", "container", "container or native")
+			f.BoolVar(&opts.ACLUpdates, "acl-updates", false, "opt into annotation-driven ACL updates at bootstrap")
 			f.StringVar(&opts.Image, "image", "", "local ACL qcow2")
 			f.StringVar(&opts.Location, "location", "westus2", "Azure region")
 			f.IntVar(&opts.TunnelMTU, "tunnel-mtu", 0, "hybrid WireGuard MTU (default: detect on first up)")
@@ -242,6 +253,9 @@ func (l *lab) run(c *cobra.Command, args []string, opts state, logFile bool) err
 		if err = json.Unmarshal(data, &l.state); err != nil {
 			return fmt.Errorf("read state: %w", err)
 		}
+		if c.Flags().Changed("acl-updates") && opts.ACLUpdates != l.ACLUpdates {
+			return errors.New("--acl-updates differs from the installed configuration; use a fresh lab")
+		}
 		for flag, pair := range map[string][2]string{
 			"environment": {opts.Environment, l.Environment},
 			"agent-mode":  {opts.Mode, l.Mode},
@@ -327,11 +341,17 @@ func (l *lab) dispatch(action string, args []string, opts state) (err error) {
 	case "status":
 		defer l.access()
 	case "test":
+		if args[0] == "acl-update" && len(args) == 1 {
+			return l.testACLUpdate()
+		}
+		if l.cosi != "" || l.targetVersion != "" || l.rollback || l.handoff {
+			return errors.New("A/B flags require test acl-update")
+		}
 		if args[0] == "lifecycle" {
 			return l.lifecycle(args[1:])
 		}
 		if args[0] != "smoke" || len(args) > 2 {
-			return errors.New("expected test smoke [TARGET] or test lifecycle [GROUP...]")
+			return errors.New("expected test smoke [TARGET], lifecycle [GROUP...] or acl-update")
 		}
 		args = args[1:]
 	}
@@ -375,6 +395,9 @@ func (l *lab) check(provision bool) error {
 		return errors.New("use a Linux amd64 workstation")
 	}
 	tools := []string{"podman", "kubectl", "ssh", "ssh-keygen", "tar", "git", "go"}
+	if l.ACLUpdates {
+		tools = append(tools, "openssl")
+	}
 	if l.Environment == "local" {
 		tools = append(tools, "sudo", "kind", "ip", "nsenter", "iptables")
 	}

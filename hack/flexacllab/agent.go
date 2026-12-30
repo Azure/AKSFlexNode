@@ -338,6 +338,15 @@ func (l *lab) install(t string, a artifact) error {
 		}
 		env += "AKS_FLEX_NODE_FETCH_BOOTSTRAP_DATA=true\nAKS_FLEX_NODE_CLUSTER_RESOURCE_ID=" + l.clusterID() + "\nAKS_FLEX_NODE_AGENT_POOL_NAME=" + pool + "\nAKS_FLEX_NODE_AUTH=" + auth + "\n"
 	}
+	if l.ACLUpdates {
+		override := `{"agent":{"enableACLUpdates":true}}`
+		// The native unit uses systemd EnvironmentFile. The container's
+		// bootstrap script instead reads everything after '=' literally.
+		if l.Mode == "native" {
+			override = quote(override)
+		}
+		env += "AKS_FLEX_NODE_CONFIG_OVERRIDES=" + override + "\n"
+	}
 	if err = l.put(t, dir+"bootstrap.env", strings.NewReader(env)); err != nil {
 		return err
 	}
@@ -459,6 +468,13 @@ func (a artifact) parameters() map[string]string {
 
 func (l *lab) operation(t, kind string, params map[string]string, wantPhase, wantReason string) error {
 	name := "flex-" + strings.ToLower(kind) + "-" + randomID(6)
+	if err := l.createOperation(t, name, kind, params); err != nil {
+		return err
+	}
+	return l.awaitOperation(name, kind, wantPhase, wantReason)
+}
+
+func (l *lab) createOperation(t, name, kind string, params map[string]string) error {
 	spec := map[string]any{"machineRef": l.node(t), "operationKind": kind, "ttlSecondsAfterFinished": 3600}
 	if params != nil {
 		spec["parameters"] = params
@@ -468,9 +484,11 @@ func (l *lab) operation(t, kind string, params map[string]string, wantPhase, wan
 		return err
 	}
 	l.detail("request machineoperation/%s", name)
-	if _, err = l.kubeInput(string(op), "create", "-f", "-"); err != nil {
-		return err
-	}
+	_, err = l.kubeInput(string(op), "create", "-f", "-")
+	return err
+}
+
+func (l *lab) awaitOperation(name, kind, wantPhase, wantReason string) error {
 	for deadline := time.Now().Add(30 * time.Minute); time.Now().Before(deadline); {
 		status, err := l.kubectl("get", "machineoperation", name, "-o", `jsonpath={.status.phase}|{.status.conditions[?(@.type=="Completed")].reason}`)
 		if err != nil {

@@ -18,6 +18,17 @@ func (l *lab) resetAndRejoin(group string, image artifact, previous string) erro
 	if err != nil {
 		return err
 	}
+	var enabledByFlex bool
+	if l.ACLUpdates {
+		if err = l.checkTrident(); err != nil {
+			return err
+		}
+		marker, err := l.remote("local", "if sudo -n test -f /etc/aks-flex-node/trident-acl-agent/enabled-by-unbounded; then echo owned; else echo preexisting; fi")
+		if err != nil {
+			return err
+		}
+		enabledByFlex = marker == "owned"
+	}
 	switch group {
 	case "agentreset":
 		if err = l.operation("local", "AgentReset", nil, "Complete", ""); err != nil {
@@ -28,6 +39,13 @@ func (l *lab) resetAndRejoin(group string, image artifact, previous string) erro
 			return err
 		}
 	case "deletion":
+		if l.ACLUpdates {
+			// A stale request must not strand the worker after confirmed
+			// deletion. No operation or IDs: Trident cannot act on it.
+			if err = l.writeUpdate(uid, "", "{}", ""); err != nil {
+				return err
+			}
+		}
 		if err = l.setMachine("", ""); err != nil {
 			return err
 		}
@@ -39,6 +57,7 @@ func (l *lab) resetAndRejoin(group string, image artifact, previous string) erro
 	}
 	if err = l.wait(5*time.Minute, func() error {
 		return l.onHost(`test ! -e /etc/systemd/system/aks-flex-node-agent.service
+test ! -e /etc/systemd/system/trident-acl-agent.service.d/zz-aks-flex-node.conf
 test ! -L /etc/systemd/system/multi-user.target.wants/aks-flex-node-agent.service
 test -z "$(ctr -n aks-flex tasks ls -q)"
 test -z "$(machinectl list-images --no-legend)"
@@ -49,6 +68,23 @@ test -f /etc/sysconfig/aks-flex-node-container
 systemctl cat aks-flex-node-bootstrap.service aks-flex-node-reset.service >/dev/null`)
 	}); err != nil {
 		return fmt.Errorf("check reset cleanup and retained installer: %w", err)
+	}
+	if l.ACLUpdates {
+		if enabledByFlex {
+			err = l.onHost(`test "$(systemctl show trident-acl-agent -p UnitFileState --value)" = disabled
+test "$(systemctl show trident-acl-agent -p ActiveState --value)" = inactive`)
+		} else {
+			err = l.onHost("systemctl is-enabled --quiet trident-acl-agent")
+		}
+		if err != nil {
+			return fmt.Errorf("check Trident ownership after reset: %w", err)
+		}
+		if group == "deletion" {
+			out, err := l.kubectl("get", "node", l.node("local"), "-o", `jsonpath={.metadata.uid}|{.metadata.annotations.acl\.azure\.com/update-request}`)
+			if err != nil || out != uid+"|{}" {
+				return errors.New("cannot verify deletion reset with an outstanding request")
+			}
+		}
 	}
 	if _, err = l.kubectl("delete", "node", l.node("local"), "--ignore-not-found", "--timeout=90s"); err != nil {
 		return err
@@ -122,6 +158,9 @@ func (l *lab) rejoinImage(image artifact, previous string) (*lab, error) {
 }
 
 func (l *lab) bootstrapLocal(extra string) error {
+	if l.ACLUpdates {
+		extra += "AKS_FLEX_NODE_CONFIG_OVERRIDES={\"agent\":{\"enableACLUpdates\":true}}\n"
+	}
 	config, err := l.localConfig()
 	if err != nil {
 		return err
