@@ -89,8 +89,11 @@ flexacllab --state-dir .flexacllab-ab down
 
 `--acl-updates` sets the [production host opt-in](../../docs/usage/azure-container-linux.md#os-updates)
 at bootstrap and on lifecycle rejoin. It never enrolls the Machine in a
-rollout. The container lifecycle tests check the new slot's Trident binding
-after repave, defer and resume `NodeReboot` around an unanswered request,
+rollout. The opted-in `repave` group uses a temporary `/run` drop-in to
+fail Trident's restart. It checks that Flex retains the stopped worker's PKI,
+restarts the Flex agent, removes the fault, and verifies automatic rebinding
+and cleanup despite an unanswered request. The other lifecycle tests
+defer and resume `NodeReboot` around an unanswered request,
 and exercise deletion with a stale request. For an upgrade
 from an older agent, opt in as described in the host guide and run
 `test lifecycle nodereboot` to pick up the host machine-ID mount.

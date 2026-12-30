@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -204,7 +205,7 @@ func (l *lab) uid() (string, error) {
 	return l.kubectl("get", "node", l.node("local"), "-o", "jsonpath={.metadata.uid}")
 }
 
-func (l *lab) repave() error {
+func (l *lab) repave() (result error) {
 	old, err := l.slot()
 	if err != nil {
 		return err
@@ -219,11 +220,77 @@ func (l *lab) repave() error {
 	}
 	version, _, _ = strings.Cut(strings.TrimPrefix(version, "v"), "+")
 	settings := "repave-" + randomID(6)
+	var restore func() error
+	if l.ACLUpdates {
+		if err = l.checkTrident(); err != nil {
+			return err
+		}
+		// Leave the current invocation running. Only the attempt to rebind
+		// the new worker will hit this failure, and systemd won't retry it.
+		file := "/run/systemd/system/trident-acl-agent.service.d/flexacllab-" + randomID(6) + ".conf"
+		restore = func() error {
+			cleanup := *l
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(l.ctx), 2*time.Minute)
+			defer cancel()
+			cleanup.ctx = ctx
+			return cleanup.onHost("rm -f " + file + "\nsystemctl daemon-reload")
+		}
+		defer func() {
+			if restore != nil {
+				result = errors.Join(result, restore())
+			}
+		}()
+		if err = l.put("local", file, strings.NewReader("[Service]\nRestart=no\nExecStartPre=/usr/bin/false\n")); err != nil {
+			return err
+		}
+		if err = l.onHost("systemctl daemon-reload"); err != nil {
+			return err
+		}
+	}
 	if err = l.setMachine(version, settings); err != nil {
 		return err
 	}
 	if _, err = l.kubectl("delete", "node", l.node("local"), "--timeout=90s"); err != nil {
 		return err
+	}
+	if l.ACLUpdates {
+		if err = l.wait(20*time.Minute, func() error {
+			return l.onHost(`jq -e '.aclHandoffPending and .activeMachine != "` + old + `"' /etc/aks-flex-node/daemon-state.json >/dev/null
+systemctl is-failed --quiet trident-acl-agent
+test -L /var/lib/machines/` + old + `/var/lib/kubelet/pki/kubelet-client-current.pem
+test "$(systemctl show systemd-nspawn@` + old + ` -p ActiveState --value)" = inactive`)
+		}); err != nil {
+			return fmt.Errorf("verify stopped worker retained during failed Trident restart: %w", err)
+		}
+		current, err := l.uid()
+		if err != nil || current == "" || current == uid {
+			return errors.New("missing replacement Node for Trident recovery")
+		}
+		if err = l.writeUpdate(current, "", "{}", ""); err != nil {
+			return err
+		}
+		if err = l.restartAgent(); err != nil {
+			return err
+		}
+		if err = restore(); err != nil {
+			return err
+		}
+		restore = nil
+		// No manual Trident restart. The daemon must recover using durable
+		// state despite a request on the new Node and then retire the old PKI.
+		if err = l.checkTrident(); err != nil {
+			return fmt.Errorf("automatic Trident recovery: %w", err)
+		}
+		if err = l.wait(3*time.Minute, func() error {
+			return l.onHost(`jq -e '.aclHandoffPending != true' /etc/aks-flex-node/daemon-state.json >/dev/null
+test ! -e /var/lib/machines/` + old)
+		}); err != nil {
+			return err
+		}
+		if err = l.writeUpdate(current, "{}", "", ""); err != nil {
+			return err
+		}
+		l.row("Trident rebind after failure", "Recovered across agent restart")
 	}
 	if err = l.wait(20*time.Minute, func() error {
 		current, err := l.slot()
