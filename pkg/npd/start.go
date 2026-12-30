@@ -42,7 +42,7 @@ func Start(log *slog.Logger, cfg *config.Config, root isolation.NodeRoot, nodeSt
 		return disabledTask{name: "start-npd", log: log}
 	}
 
-	binaryPath := "/" + npdBinaryPath
+	binaryPath := filepath.Join("/", npdBinaryPath)
 	if mode == isolation.ModeNone {
 		binaryPath = root.Path(binaryPath)
 	}

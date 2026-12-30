@@ -3,6 +3,7 @@ package utilio
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Azure/unbounded/pkg/agent/isolation"
@@ -45,16 +46,21 @@ func TestOpenNodePathMapsBackends(t *testing.T) {
 				want = filepath.Join(layout.VersionDir("v1"), "bin/aks-flex-node")
 			}
 
-			root, relative, err := OpenNodePath(node, inNode)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer root.Close()
-			if err := WriteFileInRoot(root, relative, []byte("worker"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if got, err := os.ReadFile(want); err != nil || string(got) != "worker" {
-				t.Fatalf("mapped file = %q, %v; want %s", got, err, want)
+			for _, path := range []string{inNode, strings.TrimPrefix(inNode, "/")} {
+				root, relative, err := OpenNodePath(node, path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := WriteFileInRoot(root, relative, []byte("worker"), 0o600); err != nil {
+					_ = root.Close()
+					t.Fatal(err)
+				}
+				if err := root.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if got, err := os.ReadFile(want); err != nil || string(got) != "worker" {
+					t.Fatalf("mapped %q = %q, %v; want %s", path, got, err, want)
+				}
 			}
 		})
 	}
@@ -62,7 +68,7 @@ func TestOpenNodePathMapsBackends(t *testing.T) {
 
 func TestOpenNodePathRejectsInvalidPaths(t *testing.T) {
 	t.Parallel()
-	for _, path := range []string{"etc/worker.conf", "/etc/../host.conf", "/"} {
+	for _, path := range []string{"", ".", "..", "../host.conf", "etc/../host.conf", "etc//worker.conf", "/etc/../host.conf", "/"} {
 		t.Run(path, func(t *testing.T) {
 			t.Parallel()
 			root, _, err := OpenNodePath(isolation.DirRoot{Dir: t.TempDir()}, path)

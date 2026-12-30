@@ -76,7 +76,7 @@ func Download(log *slog.Logger, cfg *config.Config, root isolation.NodeRoot) pha
 func (t *downloadTask) Name() string { return "download-npd" }
 
 func (t *downloadTask) Do(ctx context.Context) error {
-	root, binaryPath, err := utilio.OpenNodePath(t.root, "/"+npdBinaryPath)
+	root, binaryPath, err := utilio.OpenNodePath(t.root, npdBinaryPath)
 	if err != nil {
 		return fmt.Errorf("open npd binary path: %w", err)
 	}

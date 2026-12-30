@@ -43,7 +43,7 @@ func TestRenderedNPDUnitUsesCanonicalKubeconfig(t *testing.T) {
 			t.Parallel()
 			machineDir := t.TempDir()
 			var root isolation.NodeRoot = isolation.DirRoot{Dir: machineDir}
-			binaryPath := "/" + npdBinaryPath
+			binaryPath := filepath.Join("/", npdBinaryPath)
 			switch mode {
 			case isolation.ModeContainer:
 				root = container.Root{SlotName: "kube1", Dir: machineDir, HostRoot: t.TempDir()}

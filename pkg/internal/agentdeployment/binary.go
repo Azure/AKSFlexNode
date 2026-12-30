@@ -237,7 +237,7 @@ func openWorkerBinaryRoot(targetPath string) (*os.Root, string, error) {
 	if !ok || !filepath.IsAbs(rootPath) || rootPath == "/" {
 		return nil, "", fmt.Errorf("invalid worker binary path %q", targetPath)
 	}
-	return utilio.OpenNodePath(isolation.DirRoot{Dir: rootPath}, "/"+workerBinaryRelativePath)
+	return utilio.OpenNodePath(isolation.DirRoot{Dir: rootPath}, workerBinaryRelativePath)
 }
 
 func copyWorkerExecutable(sourcePath, targetPath string) error {

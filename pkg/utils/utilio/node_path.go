@@ -11,14 +11,17 @@ import (
 	"github.com/Azure/unbounded/pkg/agent/isolation/none"
 )
 
-// OpenNodePath resolves an in-node path to a confined root and a relative path.
+// OpenNodePath resolves a clean absolute or relative in-node path to a confined
+// root and a relative path.
 // Container host mounts and native versioned directories are explicit exceptions
 // to the worker rootfs; callers must close the returned root. os.Root confines
 // symlinks but not bind mounts within the rootfs.
 func OpenNodePath(node isolation.NodeRoot, inNode string) (*os.Root, string, error) {
-	if !filepath.IsAbs(inNode) || filepath.Clean(inNode) != inNode || inNode == "/" {
+	clean := filepath.Clean(inNode)
+	if clean != inNode || clean == "." || clean == "/" || !filepath.IsAbs(inNode) && !filepath.IsLocal(inNode) {
 		return nil, "", fmt.Errorf("invalid node path %q", inNode)
 	}
+	inNode = filepath.Join("/", inNode)
 
 	var base, relative string
 	switch r := node.(type) {
