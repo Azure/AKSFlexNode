@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"os"
 	"strings"
 
 	"github.com/Azure/AKSFlexNode/pkg/config"
@@ -22,7 +21,6 @@ const (
 	defaultNPDURLTemplate = "https://github.com/kubernetes/node-problem-detector/releases/download/%s/node-problem-detector-%s-linux_%s.tar.gz"
 
 	npdBinaryPath = "opt/aks-flex-node/bin/node-problem-detector"
-	npdStampPath  = npdBinaryPath + ".version"
 
 	npdConfigPath = "/etc/node-problem-detector/kernel-monitor.json"
 	npdMaxBytes   = 1 << 30
@@ -82,10 +80,6 @@ func (t *downloadTask) Do(ctx context.Context) error {
 	}
 	defer root.Close() //nolint:errcheck // read/write result is authoritative
 
-	if versionMatchInRoot(root, binaryPath, t.version) {
-		return nil // already installed at correct version
-	}
-
 	configRoot, configPath, err := utilio.OpenNodePath(t.root, npdConfigPath)
 	if err != nil {
 		return fmt.Errorf("open npd config path: %w", err)
@@ -122,11 +116,7 @@ func (t *downloadTask) Do(ctx context.Context) error {
 	if !installedBinary || !installedConfig {
 		return fmt.Errorf("npd artifact is missing the binary or config")
 	}
-	digest, err := utilio.SHA256RegularFileInRoot(root, binaryPath, npdMaxBytes)
-	if err != nil {
-		return fmt.Errorf("hash installed npd binary: %w", err)
-	}
-	return utilio.WriteFileInRoot(root, binaryPath+".version", []byte(fmt.Sprintf("%s\n%x\n", t.version, digest)), 0o644)
+	return nil
 }
 
 func constructDownloadURL(version string) string {
@@ -172,17 +162,4 @@ func Preflight(cfg *config.Config) []preflight.Checker {
 			},
 		},
 	}
-}
-
-func versionMatchInRoot(root *os.Root, binaryPath, expectedVersion string) bool {
-	info, err := root.Stat(binaryPath)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
-		return false
-	}
-	digest, err := utilio.SHA256RegularFileInRoot(root, binaryPath, npdMaxBytes)
-	if err != nil {
-		return false
-	}
-	content, err := utilio.ReadRegularFileInRoot(root, binaryPath+".version", 256)
-	return err == nil && string(content) == fmt.Sprintf("%s\n%x\n", expectedVersion, digest)
 }

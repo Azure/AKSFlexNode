@@ -1,9 +1,8 @@
 package npd
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -12,40 +11,31 @@ import (
 	"testing"
 
 	"github.com/Azure/AKSFlexNode/pkg/config"
-	"github.com/Azure/AKSFlexNode/pkg/utils/utilio"
 	"github.com/Azure/unbounded/pkg/agent/goalstates"
 	"github.com/Azure/unbounded/pkg/agent/isolation"
 	"github.com/Azure/unbounded/pkg/agent/preflight"
 )
 
-func TestVersionMatchDoesNotExecuteWorkerBinary(t *testing.T) {
+func TestDownloadDoesNotExecuteExistingWorkerBinary(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	root, err := os.OpenRoot(dir)
-	if err != nil {
+	binaryPath := filepath.Join(dir, npdBinaryPath)
+	if err := os.MkdirAll(filepath.Dir(binaryPath), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	defer root.Close()
-	marker := filepath.Join(dir, "executed")
-	binary := []byte(fmt.Sprintf("#!/bin/sh\necho executed > %q\n", marker))
-	if err := utilio.InstallFileInRoot(root, npdBinaryPath, bytes.NewReader(binary), 0o755, npdMaxBytes); err != nil {
+	marker := filepath.Join(t.TempDir(), "executed")
+	binary := []byte(fmt.Sprintf("#!/bin/sh\necho executed > %q\necho %s\n", marker, DefaultVersion))
+	if err := os.WriteFile(binaryPath, binary, 0o755); err != nil { //nolint:gosec // executable test fixture
 		t.Fatal(err)
 	}
-	digest := sha256.Sum256(binary)
-	if err := utilio.WriteFileInRoot(root, npdStampPath, []byte(fmt.Sprintf("v1\n%x\n", digest)), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if !versionMatchInRoot(root, npdBinaryPath, "v1") || versionMatchInRoot(root, npdBinaryPath, "v2") {
-		t.Fatal("version stamp did not match the installed binary and version")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	err := Download(slog.Default(), &config.Config{}, isolation.DirRoot{Dir: dir}).Do(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected canceled download instead of using the existing binary, got %v", err)
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatalf("worker binary executed on the host: %v", err)
-	}
-	if err := utilio.WriteFileInRoot(root, npdBinaryPath, []byte("changed"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if versionMatchInRoot(root, npdBinaryPath, "v1") {
-		t.Fatal("modified worker binary retained a valid stamp")
 	}
 }
 

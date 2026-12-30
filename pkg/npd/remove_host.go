@@ -40,7 +40,7 @@ func (t *removeHostTask) Do(ctx context.Context) error {
 		}
 	}
 
-	for _, path := range []string{t.root.Path(npdBinaryPath), t.root.Path(npdStampPath), t.root.Path(npdConfigPath), unit} {
+	for _, path := range []string{t.root.Path(npdBinaryPath), t.root.Path(npdConfigPath), unit} {
 		if err := os.Remove(filepath.Clean(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("remove NPD artifact %s: %w", path, err)
 		}
