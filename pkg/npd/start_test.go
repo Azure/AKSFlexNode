@@ -51,6 +51,7 @@ func TestRenderedNPDUnitUsesCanonicalKubeconfig(t *testing.T) {
 				root = none.Root{HostRoot: machineDir, Layout: none.Layout{Base: t.TempDir()}, Version: "v1"}
 				binaryPath = filepath.Join(machineDir, npdBinaryPath)
 			}
+
 			nodeStart := &goalstates.NodeStart{
 				MachineDir:  t.TempDir(),
 				MachineName: "kube1",
@@ -85,6 +86,45 @@ func TestRenderedNPDUnitUsesCanonicalKubeconfig(t *testing.T) {
 			}
 			if !strings.Contains(rendered, "--hostname-override=vm-e2e-token-1781659839") {
 				t.Fatalf("rendered unit missing hostname override:\n%s", rendered)
+			}
+		})
+	}
+}
+
+func TestNPDUnitCannotEscapeWorkerRoot(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"parent symlink", "unit symlink"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dir, outside := t.TempDir(), t.TempDir()
+			unit := filepath.Join(outside, systemdUnitNPD)
+			if err := os.WriteFile(unit, []byte("host unit"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			switch name {
+			case "parent symlink":
+				if err := os.MkdirAll(filepath.Join(dir, "etc/systemd"), 0o750); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(outside, filepath.Join(dir, "etc/systemd/system")); err != nil {
+					t.Fatal(err)
+				}
+			case "unit symlink":
+				target := filepath.Join(dir, "etc/systemd/system")
+				if err := os.MkdirAll(target, 0o750); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(unit, filepath.Join(target, systemdUnitNPD)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			task := &startTask{root: isolation.DirRoot{Dir: dir}}
+			if _, err := task.ensureServiceFile(); err == nil {
+				t.Fatal("accepted escaping worker unit path")
+			}
+			content, err := os.ReadFile(unit)
+			if err != nil || string(content) != "host unit" {
+				t.Fatalf("host unit = %q, %v", content, err)
 			}
 		})
 	}

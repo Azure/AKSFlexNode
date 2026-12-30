@@ -50,7 +50,7 @@ func TestContainerConvergenceWritesUnitsBeforeReloadAndImageCleanup(t *testing.T
 func TestContainerConvergenceMissingWorkerSkipsExecutableResolution(t *testing.T) {
 	t.Parallel()
 
-	missing := filepath.Join(t.TempDir(), "missing", "bin", "aks-flex-node")
+	missing := filepath.Join(t.TempDir(), workerBinaryRelativePath)
 	convergence := &ContainerConvergence{
 		nspawnBinaryPath: func(string) string { return missing },
 		runningExecutable: func() (string, error) {

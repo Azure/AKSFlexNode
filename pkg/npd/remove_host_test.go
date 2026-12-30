@@ -107,10 +107,12 @@ func TestRemoveHostWithoutUnit(t *testing.T) {
 			root := none.Root{HostRoot: t.TempDir()}
 			unit := root.Path(filepath.Join("/etc/systemd/system", systemdUnitNPD))
 			binary := root.Path(npdBinaryPath)
+			stamp := root.Path(npdStampPath)
 			config := root.Path(npdConfigPath)
 
 			if tt.partial {
 				writeNPDFile(t, binary, "binary")
+				writeNPDFile(t, stamp, "version")
 				writeNPDFile(t, config, "config")
 			}
 
@@ -123,7 +125,7 @@ func TestRemoveHostWithoutUnit(t *testing.T) {
 				if err := task.Do(t.Context()); err != nil {
 					t.Fatal(err)
 				}
-				assertNPDAbsent(t, unit, binary, config)
+				assertNPDAbsent(t, unit, binary, stamp, config)
 			}
 
 			if calls != 0 {
@@ -137,17 +139,22 @@ func TestRemoveHostDisablesBeforeRemovingArtifacts(t *testing.T) {
 	t.Parallel()
 
 	root := none.Root{HostRoot: filepath.Join(t.TempDir(), "host.[worker]+")}
+	if err := os.MkdirAll(root.HostRoot, 0o750); err != nil {
+		t.Fatal(err)
+	}
 	unit := renderHostUnit(t, root)
 	binary := root.Path(npdBinaryPath)
+	stamp := root.Path(npdStampPath)
 	config := root.Path(npdConfigPath)
 	writeNPDFile(t, binary, "binary")
+	writeNPDFile(t, stamp, "version")
 	writeNPDFile(t, config, "config")
 
 	calls := 0
 	task := newTestRemoveHost(t, root, func(_ context.Context, _ *slog.Logger, command string, args ...string) (string, error) {
 		calls++
 		checkDisableCommand(t, command, args)
-		for _, path := range []string{unit, binary, config} {
+		for _, path := range []string{unit, binary, stamp, config} {
 			if _, err := os.Lstat(path); err != nil {
 				t.Errorf("artifact %s removed before disable: %v", path, err)
 			}
@@ -162,7 +169,7 @@ func TestRemoveHostDisablesBeforeRemovingArtifacts(t *testing.T) {
 	if calls != 1 {
 		t.Fatalf("disable calls = %d, want 1", calls)
 	}
-	assertNPDAbsent(t, unit, binary, config)
+	assertNPDAbsent(t, unit, binary, stamp, config)
 }
 
 func TestRemoveHostReturnsUnitInspectionError(t *testing.T) {

@@ -3,10 +3,11 @@ package npd
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
+	"os"
 	"strings"
-
-	utilexec "k8s.io/utils/exec"
+	"syscall"
 
 	"github.com/Azure/AKSFlexNode/pkg/config"
 	"github.com/Azure/AKSFlexNode/pkg/utils/utilhost"
@@ -23,8 +24,10 @@ const (
 	defaultNPDURLTemplate = "https://github.com/kubernetes/node-problem-detector/releases/download/%s/node-problem-detector-%s-linux_%s.tar.gz"
 
 	npdBinaryPath = "opt/aks-flex-node/bin/node-problem-detector"
+	npdStampPath  = npdBinaryPath + ".version"
 
 	npdConfigPath = "/etc/node-problem-detector/kernel-monitor.json"
+	npdMaxBytes   = 1 << 30
 
 	npdArtifactCheckName = "npd-artifact"
 	npdArtifactTarget    = "node-problem-detector artifact"
@@ -75,10 +78,13 @@ func Download(log *slog.Logger, cfg *config.Config, root isolation.NodeRoot) pha
 func (t *downloadTask) Name() string { return "download-npd" }
 
 func (t *downloadTask) Do(ctx context.Context) error {
-	hostBinaryPath := t.root.Path(npdBinaryPath)
-	hostConfigPath := t.root.Path(npdConfigPath)
+	root, err := os.OpenRoot(t.root.Path("/"))
+	if err != nil {
+		return fmt.Errorf("open node rootfs: %w", err)
+	}
+	defer root.Close() //nolint:errcheck // read/write result is authoritative
 
-	if versionMatch(hostBinaryPath, t.version) {
+	if versionMatchInRoot(root, t.version) {
 		return nil // already installed at correct version
 	}
 
@@ -87,6 +93,7 @@ func (t *downloadTask) Do(ctx context.Context) error {
 		return fmt.Errorf("construct npd download source: %w", err)
 	}
 
+	installedBinary, installedConfig := false, false
 	for tarFile, err := range downloadSource.DecompressTarGz(ctx) {
 		if err != nil {
 			return fmt.Errorf("decompress npd tar: %w", err)
@@ -94,19 +101,28 @@ func (t *downloadTask) Do(ctx context.Context) error {
 
 		switch tarFile.Name {
 		case "bin/node-problem-detector":
-			if err := utilio.InstallFile(hostBinaryPath, tarFile.Body, 0o755); err != nil { //nolint:gosec // binary must be executable
+			if err := utilio.InstallFileInRoot(root, npdBinaryPath, tarFile.Body, 0o755, npdMaxBytes); err != nil { //nolint:gosec // binary must be executable
 				return fmt.Errorf("install npd binary: %w", err)
 			}
+			installedBinary = true
 		case "config/kernel-monitor.json":
-			if err := utilio.InstallFile(hostConfigPath, tarFile.Body, 0o644); err != nil { //nolint:gosec // config must be readable
+			if err := utilio.InstallFileInRoot(root, strings.TrimPrefix(npdConfigPath, "/"), tarFile.Body, 0o644, npdMaxBytes); err != nil { //nolint:gosec // config must be readable
 				return fmt.Errorf("install npd config: %w", err)
 			}
+			installedConfig = true
 		default:
 			continue
 		}
 	}
 
-	return nil
+	if !installedBinary || !installedConfig {
+		return fmt.Errorf("npd artifact is missing the binary or config")
+	}
+	digest, err := utilio.SHA256RegularFileInRoot(root, npdBinaryPath, npdMaxBytes)
+	if err != nil {
+		return fmt.Errorf("hash installed npd binary: %w", err)
+	}
+	return utilio.WriteFileInRoot(root, npdStampPath, []byte(fmt.Sprintf("%s\n%x\n", t.version, digest)), 0o644)
 }
 
 func constructDownloadURL(version string) string {
@@ -154,13 +170,24 @@ func Preflight(cfg *config.Config) []preflight.Checker {
 	}
 }
 
-func versionMatch(hostBinaryPath, expectedVersion string) bool {
-	if !utilio.IsExecutable(hostBinaryPath) {
+func versionMatchInRoot(root *os.Root, expectedVersion string) bool {
+	info, err := root.Stat(npdBinaryPath)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
 		return false
 	}
-	output, err := utilexec.New().Command(hostBinaryPath, "--version").Output()
+	digest, err := utilio.SHA256RegularFileInRoot(root, npdBinaryPath, npdMaxBytes)
 	if err != nil {
 		return false
 	}
-	return strings.Contains(string(output), expectedVersion)
+	stamp, err := root.OpenFile(npdStampPath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return false
+	}
+	defer stamp.Close() //nolint:errcheck // version check is best effort
+	info, err = stamp.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	content, err := io.ReadAll(io.LimitReader(stamp, 256))
+	return err == nil && string(content) == fmt.Sprintf("%s\n%x\n", expectedVersion, digest)
 }

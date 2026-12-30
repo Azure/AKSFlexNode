@@ -1,16 +1,53 @@
 package npd
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 
 	"github.com/Azure/AKSFlexNode/pkg/config"
+	"github.com/Azure/AKSFlexNode/pkg/utils/utilio"
 	"github.com/Azure/unbounded/pkg/agent/goalstates"
 	"github.com/Azure/unbounded/pkg/agent/isolation"
 	"github.com/Azure/unbounded/pkg/agent/preflight"
 )
+
+func TestVersionMatchDoesNotExecuteWorkerBinary(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	marker := filepath.Join(dir, "executed")
+	binary := []byte(fmt.Sprintf("#!/bin/sh\necho executed > %q\n", marker))
+	if err := utilio.InstallFileInRoot(root, npdBinaryPath, bytes.NewReader(binary), 0o755, npdMaxBytes); err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(binary)
+	if err := utilio.WriteFileInRoot(root, npdStampPath, []byte(fmt.Sprintf("v1\n%x\n", digest)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !versionMatchInRoot(root, "v1") || versionMatchInRoot(root, "v2") {
+		t.Fatal("version stamp did not match the installed binary and version")
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("worker binary executed on the host: %v", err)
+	}
+	if err := utilio.WriteFileInRoot(root, npdBinaryPath, []byte("changed"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if versionMatchInRoot(root, "v1") {
+		t.Fatal("modified worker binary retained a valid stamp")
+	}
+}
 
 func TestConstructDownloadSource(t *testing.T) {
 	t.Parallel()

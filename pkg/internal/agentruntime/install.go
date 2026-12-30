@@ -3,10 +3,11 @@ package agentruntime
 import (
 	"context"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
+	"github.com/Azure/AKSFlexNode/pkg/utils/utilio"
 	"github.com/Azure/unbounded/pkg/agent/isolation"
 )
 
@@ -23,26 +24,34 @@ func (t *installBinaryTask) Do(_ context.Context) error {
 		return fmt.Errorf("resolve self executable: %w", err)
 	}
 
-	destPath := t.root.Path("/usr/local/bin/aks-flex-node")
-	if err := os.MkdirAll(filepath.Dir(destPath), 0o750); err != nil { //nolint:gosec // directory needs to be traversable
-		return fmt.Errorf("create destination directory: %w", err)
-	}
-
 	src, err := os.Open(selfPath) //nolint:gosec // path is from os.Executable(), not user input
 	if err != nil {
 		return fmt.Errorf("open self binary: %w", err)
 	}
 	defer func() { _ = src.Close() }()
 
-	dst, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o750) //nolint:gosec // binary must be executable
+	destination := t.root.Path("/usr/local/bin/aks-flex-node")
+	rootPath := t.root.Path("/")
+	relative, err := filepath.Rel(rootPath, destination)
 	if err != nil {
-		return fmt.Errorf("create destination binary: %w", err)
+		return fmt.Errorf("resolve worker binary path: %w", err)
 	}
-	defer func() { _ = dst.Close() }()
-
-	if _, err := io.Copy(dst, src); err != nil {
-		return fmt.Errorf("copy binary: %w", err)
+	if relative == ".." || strings.HasPrefix(relative, "../") {
+		// Native mode maps /usr/local/bin into the host agent's versioned layout.
+		rootPath = filepath.Dir(filepath.Dir(destination))
+		relative = filepath.Join("bin", "aks-flex-node")
+		if err := os.MkdirAll(rootPath, 0o750); err != nil { //nolint:gosec // trusted native layout
+			return fmt.Errorf("create native binary layout: %w", err)
+		}
 	}
+	root, err := os.OpenRoot(rootPath)
+	if err != nil {
+		return fmt.Errorf("open node rootfs: %w", err)
+	}
+	defer root.Close() //nolint:errcheck // copy result is authoritative
 
+	if err := utilio.InstallFileInRoot(root, relative, src, 0o750, 1<<30); err != nil { //nolint:gosec // binary must be executable
+		return fmt.Errorf("install worker binary: %w", err)
+	}
 	return nil
 }

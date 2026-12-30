@@ -2,11 +2,13 @@ package utilio
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 
 	"github.com/google/renameio/v2"
 )
@@ -95,4 +97,58 @@ func WriteFileInRoot(root *os.Root, filename string, content []byte, perm os.Fil
 		return err
 	}
 	return root.Rename(tmp, filename)
+}
+
+// InstallFileInRoot streams a file into a worker rootfs without following paths outside it.
+func InstallFileInRoot(root *os.Root, filename string, r io.Reader, perm os.FileMode, maxBytes int64) error {
+	if maxBytes <= 0 {
+		return fmt.Errorf("invalid maxBytes: %d", maxBytes)
+	}
+	if err := root.MkdirAll(filepath.Dir(filename), 0o750); err != nil {
+		return err
+	}
+	tmp := filename + "." + rand.Text()
+	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if err != nil {
+		return err
+	}
+	defer root.Remove(tmp) //nolint:errcheck // best-effort temporary file cleanup
+	n, copyErr := io.Copy(f, io.LimitReader(r, maxBytes+1))
+	if n > maxBytes {
+		copyErr = fmt.Errorf("%w: %d bytes exceeds limit %d", ErrFileTooLarge, n, maxBytes)
+	}
+	if copyErr == nil {
+		copyErr = f.Sync()
+	}
+	if err := errors.Join(copyErr, f.Close()); err != nil {
+		return err
+	}
+	return root.Rename(tmp, filename)
+}
+
+// SHA256RegularFileInRoot rejects special files before reading worker-controlled content.
+func SHA256RegularFileInRoot(root *os.Root, filename string, maxBytes int64) ([sha256.Size]byte, error) {
+	var digest [sha256.Size]byte
+	file, err := root.OpenFile(filename, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return digest, err
+	}
+	defer file.Close() //nolint:errcheck // read result is authoritative
+	info, err := file.Stat()
+	if err != nil {
+		return digest, err
+	}
+	if !info.Mode().IsRegular() {
+		return digest, fmt.Errorf("%s is not a regular file", filename)
+	}
+	hasher := sha256.New()
+	n, err := io.Copy(hasher, io.LimitReader(file, maxBytes+1))
+	if err != nil {
+		return digest, err
+	}
+	if n > maxBytes {
+		return digest, fmt.Errorf("%w: %d bytes exceeds limit %d", ErrFileTooLarge, n, maxBytes)
+	}
+	copy(digest[:], hasher.Sum(nil))
+	return digest, nil
 }

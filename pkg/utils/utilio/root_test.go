@@ -1,10 +1,93 @@
 package utilio
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 )
+
+func TestInstallFileInRootConfinesWorkerWrites(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"parent escape", "final symlink", "relative parent", "size limit"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dir, outside := t.TempDir(), t.TempDir()
+			root, err := os.OpenRoot(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+			sentinel := filepath.Join(outside, "agent")
+			if err := os.WriteFile(sentinel, []byte("original"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			path := "bin/agent"
+			switch name {
+			case "parent escape":
+				if err := root.Symlink(outside, "bin"); err != nil {
+					t.Fatal(err)
+				}
+			case "final symlink":
+				if err := root.Mkdir("bin", 0o750); err != nil {
+					t.Fatal(err)
+				}
+				if err := root.Symlink(sentinel, path); err != nil {
+					t.Fatal(err)
+				}
+			case "relative parent":
+				if err := root.Mkdir("real", 0o750); err != nil {
+					t.Fatal(err)
+				}
+				if err := root.Symlink("real", "bin"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			limit := int64(11)
+			if name == "size limit" {
+				limit = 3
+			}
+			err = InstallFileInRoot(root, path, strings.NewReader("replacement"), 0o750, limit)
+			if (name == "parent escape" || name == "size limit") && err == nil {
+				t.Fatal("expected an error")
+			}
+			if name == "size limit" && !errors.Is(err, ErrFileTooLarge) {
+				t.Fatalf("size limit error = %v", err)
+			}
+			if (name == "final symlink" || name == "relative parent") && err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(sentinel)
+			if err != nil || string(got) != "original" {
+				t.Fatalf("outside file = %q, %v", got, err)
+			}
+			if name == "final symlink" || name == "relative parent" {
+				got, err := root.ReadFile(path)
+				if err != nil || string(got) != "replacement" {
+					t.Fatalf("installed file = %q, %v", got, err)
+				}
+			}
+		})
+	}
+}
+
+func TestSHA256RegularFileInRootRejectsFIFO(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := syscall.Mkfifo(filepath.Join(dir, "agent"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SHA256RegularFileInRoot(root, "agent", 1024); err == nil {
+		t.Fatal("accepted a FIFO as an executable")
+	}
+}
 
 func TestWriteFileInRoot(t *testing.T) {
 	t.Parallel()

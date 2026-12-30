@@ -25,7 +25,10 @@ func TestHostUpgradeJudgmentMechanics(t *testing.T) {
 	if err := os.Symlink(paths.GreenPath, paths.LastGoodPath); err != nil {
 		t.Fatal(err)
 	}
-	worker := filepath.Join(t.TempDir(), "worker-agent")
+	worker := filepath.Join(t.TempDir(), workerBinaryRelativePath)
+	if err := os.MkdirAll(filepath.Dir(worker), 0o750); err != nil {
+		t.Fatal(err)
+	}
 	writeExecutable(t, worker, "candidate")
 	executor := &HostUpgrade{
 		paths:             paths,
@@ -131,7 +134,7 @@ func TestContainerUpgradeJudgmentMechanics(t *testing.T) {
 
 			executor, calls := newTestContainerUpgrade(t, tc.running)
 			running := writeTestFile(t, filepath.Join(t.TempDir(), "running"), "candidate agent")
-			worker := writeTestFile(t, filepath.Join(t.TempDir(), "worker"), tc.worker)
+			worker := writeTestFile(t, filepath.Join(t.TempDir(), workerBinaryRelativePath), tc.worker)
 			executor.runningExecutable = func() (string, error) { return running, nil }
 			executor.nspawnBinaryPath = func(string) string { return worker }
 			if err := executor.images.write(testAgentImageV2, testAgentImageV1); err != nil {

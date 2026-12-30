@@ -50,7 +50,7 @@ func TestHostUpgradeWorkerSynchronization(t *testing.T) {
 			if mode == isolation.ModeNone {
 				slot = "kube1"
 			}
-			helper := filepath.Join(t.TempDir(), "worker", "agent")
+			helper := filepath.Join(t.TempDir(), workerBinaryRelativePath)
 			executor := &HostUpgrade{
 				log:     discardLogger(),
 				paths:   paths,

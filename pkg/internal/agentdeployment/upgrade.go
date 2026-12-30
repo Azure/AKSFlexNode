@@ -10,9 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Azure/AKSFlexNode/pkg/utils/utilexec"
+	"github.com/Azure/AKSFlexNode/pkg/utils/utilio"
 	"github.com/Azure/unbounded/pkg/agent/agentbinary"
 	"github.com/Azure/unbounded/pkg/agent/hostroot"
 	"github.com/Azure/unbounded/pkg/agent/isolation"
@@ -181,7 +183,7 @@ func (e *HostUpgrade) Stage(ctx context.Context, request UpgradeRequest) error {
 		return e.rollbackAfterStage(ctx, fmt.Errorf("staged agent binary resolved to unexpected slot"))
 	}
 	if e.mode != isolation.ModeNone {
-		if err := copyExecutable(current, e.helperPaths[signal.ActiveMachine]); err != nil {
+		if err := copyWorkerExecutable(current, e.helperPaths[signal.ActiveMachine]); err != nil {
 			return e.rollbackAfterStage(ctx, fmt.Errorf("synchronize worker credential helper: %w", err))
 		}
 	}
@@ -387,7 +389,7 @@ func validateStartedAgentUpgrade(paths UpgradePaths, signal *UpgradeSignal, mode
 		return nil
 	}
 
-	equal, err := filesHaveEqualSHA256(current, helperPaths[signal.ActiveMachine])
+	equal, err := filesHaveEqualWorkerSHA256(current, helperPaths[signal.ActiveMachine])
 	if err != nil {
 		return fmt.Errorf("verify synchronized worker credential helper: %w", err)
 	}
@@ -431,7 +433,7 @@ func rollbackAgentUpgradeFiles(paths UpgradePaths, signal *UpgradeSignal, mode i
 		return fmt.Errorf("restore last-good agent binary: %w", err)
 	}
 	if mode != isolation.ModeNone && validNspawnMachine(signal.ActiveMachine) {
-		if err := copyExecutable(lastGood, helperPaths[signal.ActiveMachine]); err != nil {
+		if err := copyWorkerExecutable(lastGood, helperPaths[signal.ActiveMachine]); err != nil {
 			return err
 		}
 	}
@@ -450,13 +452,34 @@ func filesHaveEqualSHA256(firstPath, secondPath string) (bool, error) {
 	return first == second, nil
 }
 
+func filesHaveEqualWorkerSHA256(hostPath, workerPath string) (bool, error) {
+	hostDigest, err := fileSHA256(hostPath)
+	if err != nil {
+		return false, err
+	}
+	root, err := openWorkerBinaryRoot(workerPath)
+	if err != nil {
+		return false, err
+	}
+	defer root.Close() //nolint:errcheck // read result is authoritative
+	workerDigest, err := utilio.SHA256RegularFileInRoot(root, workerBinaryRelativePath, upgradeMaxBinaryBytes)
+	return hostDigest == workerDigest, err
+}
+
 func fileSHA256(path string) ([sha256.Size]byte, error) {
 	var digest [sha256.Size]byte
-	file, err := os.Open(path) //nolint:gosec // fixed root-owned agent paths
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0) //nolint:gosec // fixed root-owned agent paths
 	if err != nil {
 		return digest, err
 	}
 	defer file.Close() //nolint:errcheck // read result is authoritative
+	info, err := file.Stat()
+	if err != nil {
+		return digest, err
+	}
+	if !info.Mode().IsRegular() {
+		return digest, fmt.Errorf("%s is not a regular file", path)
+	}
 	hasher := sha256.New()
 	limited := io.LimitReader(file, upgradeMaxBinaryBytes+1)
 	n, err := io.Copy(hasher, limited)

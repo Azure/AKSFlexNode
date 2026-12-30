@@ -343,7 +343,7 @@ func (e *ContainerUpgrade) ValidateStarted(signal *UpgradeSignal) error {
 		return err
 	}
 	// Startup convergence copies the running agent into the active machine.
-	equal, err := filesHaveEqualSHA256(running, e.nspawnBinaryPath(signal.ActiveMachine))
+	equal, err := filesHaveEqualWorkerSHA256(running, e.nspawnBinaryPath(signal.ActiveMachine))
 	if err != nil {
 		return fmt.Errorf("verify synchronized nspawn agent binary: %w", err)
 	}
@@ -509,17 +509,27 @@ func (c *ContainerConvergence) Converge(ctx context.Context) (bool, error) {
 // SyncActiveWorker copies the running agent into the resolved active worker, if present.
 func (c *ContainerConvergence) SyncActiveWorker(machine string) error {
 	destination := c.nspawnBinaryPath(machine)
-	if _, err := os.Stat(filepath.Dir(destination)); errors.Is(err, os.ErrNotExist) {
+	root, err := openWorkerBinaryRoot(destination)
+	if errors.Is(err, os.ErrNotExist) {
 		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer root.Close() //nolint:errcheck // read result is authoritative
+	if _, err := root.Stat(filepath.Dir(workerBinaryRelativePath)); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
 	}
 	running, err := c.runningExecutable()
 	if err != nil {
 		return err
 	}
-	if equal, err := filesHaveEqualSHA256(running, destination); err == nil && equal {
+	if equal, err := filesHaveEqualWorkerSHA256(running, destination); err == nil && equal {
 		return nil
 	}
-	if err := copyExecutable(running, destination); err != nil {
+	if err := copyWorkerExecutable(running, destination); err != nil {
 		return fmt.Errorf("synchronize the agent binary in %s: %w", machine, err)
 	}
 	c.log.Info("synchronized the agent binary in the active machine", "machine", machine)

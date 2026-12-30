@@ -57,6 +57,47 @@ func TestInstallBinaryUsesNodeRoot(t *testing.T) {
 	}
 }
 
+func TestInstallBinaryCannotWriteOutsideWorker(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"directory symlink", "file symlink"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dir, outside := t.TempDir(), t.TempDir()
+			hostFile := filepath.Join(outside, "aks-flex-node")
+			if err := os.WriteFile(hostFile, []byte("host content"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(dir, "usr/local"), 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if name == "directory symlink" {
+				if err := os.Symlink(outside, filepath.Join(dir, "usr/local/bin")); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				destDir := filepath.Join(dir, "usr/local/bin")
+				if err := os.Mkdir(destDir, 0o750); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(hostFile, filepath.Join(destDir, "aks-flex-node")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := (&installBinaryTask{root: isolation.DirRoot{Dir: dir}}).Do(t.Context())
+			if name == "directory symlink" && err == nil {
+				t.Fatal("installed through escaping directory symlink")
+			}
+			if name == "file symlink" && err != nil {
+				t.Fatal(err)
+			}
+			content, err := os.ReadFile(hostFile)
+			if err != nil || string(content) != "host content" {
+				t.Fatalf("host file = %q, %v", content, err)
+			}
+		})
+	}
+}
+
 func binaryDigest(t *testing.T, path string) []byte {
 	t.Helper()
 	file, err := os.Open(path)
