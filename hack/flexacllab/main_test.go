@@ -18,7 +18,7 @@ import (
 func newTestLab(t *testing.T) *lab {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "Phil's lab $(false)")
-	l := &lab{dir: dir, ctx: t.Context(), state: state{Root: dir, Environment: "local", Owner: randomID(16), Mode: "container", Expected: map[string]string{}, Gallery: "test", Location: "westus2", Build: "3.20261027.1"}}
+	l := &lab{dir: dir, ctx: t.Context(), state: &state{Root: dir, Environment: "local", Owner: randomID(16), Mode: "container", Expected: map[string]string{}, Gallery: "test", Location: "westus2", Build: "3.20261027.1"}}
 	if err := os.MkdirAll(l.file("ssh"), 0700); err != nil {
 		t.Fatal(err)
 	}

@@ -117,7 +117,7 @@ func TestServingRequest(t *testing.T) {
 				t.Fatal(err)
 			}
 			s.Request = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der})
-			if validServingRequest(s, node) != (tc.change == nil) {
+			if validServingRequest(s, node, workerIP) != (tc.change == nil) {
 				t.Fatal("unexpected CSR acceptance")
 			}
 		})

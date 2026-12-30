@@ -153,6 +153,8 @@ func (l *lab) rejoinImage(image artifact, previous string) (*lab, error) {
 		}
 	}
 	joined := *l
+	stateCopy := *l.state
+	joined.state = &stateCopy
 	joined.Expected = map[string]string{"local": image.id}
 	return &joined, nil
 }
