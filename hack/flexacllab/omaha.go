@@ -98,6 +98,8 @@ func readCOSI(f *os.File, version string) (cosiImage, error) {
 type omaha struct {
 	image               cosiImage
 	url, from           string
+	ca                  string
+	proxy               http.Handler
 	checked, downloaded atomic.Bool
 	emptyTrack          atomic.Bool
 }
@@ -144,8 +146,12 @@ func (s *omaha) update(w http.ResponseWriter, r *http.Request) {
 
 func (s *omaha) handler(f *os.File) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v1/update", s.update)
-	mux.HandleFunc("POST /v1/update/{$}", s.update)
+	update := s.proxy
+	if update == nil {
+		update = http.HandlerFunc(s.update)
+	}
+	mux.Handle("POST /v1/update", update)
+	mux.Handle("POST /v1/update/{$}", update)
 	mux.HandleFunc("GET /target.cosi", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
 			s.downloaded.Store(true)
@@ -158,13 +164,17 @@ func (s *omaha) handler(f *os.File) http.Handler {
 }
 
 func (l *lab) serveCOSI(f *os.File, img cosiImage, from string) (*omaha, func() error, error) {
+	return l.serveUpdate(f, img, from, "127.0.0.1", "10.0.2.2", nil, []*lab{l})
+}
+
+func (l *lab) serveUpdate(f *os.File, img cosiImage, from, bind, host string, proxy http.Handler, workers []*lab) (*omaha, func() error, error) {
 	dir, err := os.MkdirTemp(l.file(""), "omaha-")
 	if err != nil {
 		return nil, nil, err
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
 	cert, key := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
-	if _, err = l.cmd("openssl", "req", "-x509", "-newkey", "rsa:3072", "-nodes", "-days", "1", "-subj", "/CN=flexacllab", "-addext", "subjectAltName=IP:10.0.2.2", "-keyout", key, "-out", cert); err != nil {
+	if _, err = l.cmd("openssl", "req", "-x509", "-newkey", "rsa:3072", "-nodes", "-days", "1", "-subj", "/CN=flexacllab", "-addext", "subjectAltName=IP:"+host, "-keyout", key, "-out", cert); err != nil {
 		return nil, nil, err
 	}
 	pair, err := tls.LoadX509KeyPair(cert, key)
@@ -175,7 +185,7 @@ func (l *lab) serveCOSI(f *os.File, img cosiImage, from string) (*omaha, func() 
 	if err != nil {
 		return nil, nil, err
 	}
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	ln, err := net.Listen("tcp4", bind+":0")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -184,7 +194,7 @@ func (l *lab) serveCOSI(f *os.File, img cosiImage, from string) (*omaha, func() 
 		_ = ln.Close()
 		return nil, nil, err
 	}
-	s := &omaha{image: img, url: "https://10.0.2.2:" + port, from: from}
+	s := &omaha{image: img, url: "https://" + host + ":" + port, from: from, ca: string(public), proxy: proxy}
 	// Older Trident OpenSSL builds mishandle TLS 1.3 post-handshake tickets.
 	srv := &http.Server{Handler: s.handler(f), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: time.Minute, WriteTimeout: 20 * time.Minute, IdleTimeout: time.Minute,
 		TLSConfig: &tls.Config{ // #nosec G402 -- Trident compatibility on the disposable loopback server only.
@@ -193,24 +203,31 @@ func (l *lab) serveCOSI(f *os.File, img cosiImage, from string) (*omaha, func() 
 		},
 	}
 	go func() { _ = srv.ServeTLS(ln, "", "") }()
-	const anchor = "/etc/pki/ca-trust/source/anchors/flexacllab.crt"
-	const link = "/etc/pki/tls/certs/flexacllab.pem"
+	anchor := "/etc/pki/ca-trust/source/anchors/" + l.name() + ".crt"
+	link := "/etc/pki/tls/certs/" + l.name() + ".pem"
+	var installed []*lab
 	stop := func() error {
 		_ = srv.Close()
-		cleanup := *l
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(l.ctx), time.Minute)
-		defer cancel()
-		cleanup.ctx = ctx
-		if err := cleanup.onHost("rm -f " + anchor + " " + link + "\nupdate-ca-trust extract\nopenssl rehash /etc/pki/tls/certs"); err != nil {
-			return fmt.Errorf("remove temporary test trust: %w", err)
+		var result error
+		for _, worker := range installed {
+			cleanup := *worker
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(l.ctx), time.Minute)
+			cleanup.ctx = ctx
+			if err := cleanup.onHost("rm -f " + anchor + " " + link + "\nupdate-ca-trust extract\nopenssl rehash /etc/pki/tls/certs"); err != nil {
+				result = errors.Join(result, fmt.Errorf("remove temporary test trust from %s: %w", worker.node("local"), err))
+			}
+			cancel()
 		}
-		return nil
+		return result
 	}
-	if err = l.put("local", anchor, strings.NewReader(string(public))); err == nil {
-		err = l.onHost("chmod 0644 " + anchor + "\nupdate-ca-trust extract\ninstall -m 0644 " + anchor + " " + link + "\nopenssl rehash /etc/pki/tls/certs")
-	}
-	if err != nil {
-		return nil, nil, errors.Join(fmt.Errorf("install test server trust: %w", err), stop())
+	for _, worker := range workers {
+		installed = append(installed, worker)
+		if err = worker.put("local", anchor, strings.NewReader(s.ca)); err == nil {
+			err = worker.onHost("chmod 0644 " + anchor + "\nupdate-ca-trust extract\ninstall -m 0644 " + anchor + " " + link + "\nopenssl rehash /etc/pki/tls/certs")
+		}
+		if err != nil {
+			return nil, nil, errors.Join(fmt.Errorf("install test server trust: %w", err), stop())
+		}
 	}
 	return s, stop, nil
 }

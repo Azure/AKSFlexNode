@@ -33,19 +33,23 @@ type state struct {
 	TunnelMTU                                              int `json:",omitempty"`
 	KindID                                                 string
 	ACLUpdates                                             bool `json:",omitempty"`
+	Workers                                                int  `json:",omitempty"`
+	PeerPort                                               int  `json:",omitempty"`
 	Agent                                                  selection
 	Expected                                               map[string]string
 	Upgraded                                               map[string]selection `json:",omitempty"`
 }
 
 type lab struct {
-	state
+	*state
 	ctx                 context.Context
 	dir                 string
 	source              string
 	resolved            selection
 	cosi, targetVersion string
+	centerpivot         string
 	rollback, handoff   bool
+	peer                bool
 	output
 	execute func(*exec.Cmd) ([]byte, error)
 }
@@ -57,11 +61,32 @@ func randomID(n int) string {
 }
 
 func (l *lab) name() string              { return "facl-" + l.Owner[:10] }
-func (l *lab) node(target string) string { return target + "-" + l.name() }
-func (l *lab) path(name string) string   { return filepath.Join(l.dir, name) }
-func (l *lab) file(name string) string   { return l.path(filepath.Join(l.Owner, name)) }
-func (l *lab) kubeconfig() string        { return l.file("kubeconfig") }
+func (l *lab) node(target string) string { return l.target(target) + "-" + l.name() }
+
+// The two guests share the lab owner, cluster, registry and SSH key. A
+// worker view scopes local probes (including serving CSR approval) to one VM.
+func (l *lab) worker(target string) *lab {
+	if target != "peer" {
+		return l
+	}
+	peer := *l
+	peer.peer = true
+	return &peer
+}
+
+func (l *lab) target(t string) string {
+	if l.peer && t == "local" {
+		return "peer"
+	}
+	return t
+}
+func (l *lab) path(name string) string { return filepath.Join(l.dir, name) }
+func (l *lab) file(name string) string { return l.path(filepath.Join(l.Owner, name)) }
+func (l *lab) kubeconfig() string      { return l.file("kubeconfig") }
 func (l *lab) targets() []string {
+	if l.Workers == 2 {
+		return []string{"local", "peer"}
+	}
 	if l.Environment == "hybrid" {
 		return []string{"azure", "local"}
 	}
@@ -87,6 +112,9 @@ func (l *lab) validate() error {
 	if l.ACLUpdates && l.Environment != "local" {
 		return errors.New("--acl-updates requires a local kind lab")
 	}
+	if l.Workers < 0 || l.Workers > 2 || (l.Workers == 2 && (l.Environment != "local" || l.Mode != "container" || !l.ACLUpdates)) {
+		return errors.New("two workers require a local container lab with --acl-updates")
+	}
 	if !safeName.MatchString(l.Gallery) || !safeName.MatchString(l.Location) || !regexp.MustCompile(`^\d+\.\d+\.\d+$`).MatchString(l.Build) {
 		return errors.New("expected a gallery name, region and explicit numeric ACL version")
 	}
@@ -96,7 +124,7 @@ func (l *lab) validate() error {
 	if strings.ContainsAny(l.dir, ",:\r\n") {
 		return errors.New("choose a state directory without commas, colons or line breaks for QEMU and Podman mounts")
 	}
-	if l.Port < 0 || l.Port > 65535 {
+	if l.Port < 0 || l.Port > 65535 || l.PeerPort < 0 || l.PeerPort > 65535 || l.PeerPort != 0 && (l.Workers != 2 || l.PeerPort == l.Port) {
 		return errors.New("invalid saved SSH port")
 	}
 	if l.TunnelMTU != 0 && (l.Environment != "hybrid" || l.TunnelMTU < 576 || l.TunnelMTU > 9000) {
@@ -129,7 +157,7 @@ func main() {
 }
 
 func command() *cobra.Command {
-	l := &lab{}
+	l := &lab{state: &state{}}
 	root := &cobra.Command{Use: "flexacllab", Short: "Develop and test Flex Nodes on Azure Container Linux", SilenceUsage: true, SilenceErrors: true}
 	root.CompletionOptions.DisableDefaultCmd = true
 	flags := root.PersistentFlags()
@@ -142,15 +170,16 @@ func command() *cobra.Command {
 	for _, spec := range []struct{ use, help string }{
 		{"check", "Check lab prerequisites"}, {"up", "Create or resume the lab"}, {"down", "Delete the lab's resources"},
 		{"status", "Show workers and Kubernetes access"}, {"kubeconfig", "Print only the absolute kubeconfig path"},
-		{"inspect [all|azure|local]", "Inspect workers read-only"}, {"ssh TARGET", "Open an SSH session"}, {"logs TARGET", "Show recent agent and bootstrap journal events"},
+		{"inspect [all|azure|local|peer]", "Inspect workers read-only"}, {"ssh TARGET", "Open an SSH session"}, {"logs TARGET", "Show recent agent and bootstrap journal events"},
 		{"start TARGET", "Start a worker"}, {"stop TARGET", "Stop a worker"}, {"upgrade TARGET", "Activate an agent artifact"},
-		{"test smoke [TARGET] | lifecycle [GROUP...] | acl-update", "Run smoke, lifecycle or ACL A/B checks"},
+		{"test smoke [TARGET] | lifecycle [GROUP...] | acl-update | centerpivot", "Run smoke, lifecycle or ACL A/B checks"},
 	} {
 		c := &cobra.Command{Use: spec.use, Short: spec.help, Args: cobra.NoArgs}
 		if c.Name() == "test" {
 			c.Args = cobra.MinimumNArgs(1)
-			c.Long = "Run smoke [all|local|azure], lifecycle [GROUP...] or acl-update [--cosi FILE --target-version VERSION [--handoff] [--rollback]] on a disposable local worker.\nLifecycle groups (in execution order): " + strings.Join(lifecycleGroups, ", ")
+			c.Long = "Run smoke [all|local|peer|azure], lifecycle [GROUP...] or acl-update [--cosi FILE --target-version VERSION [--handoff] [--rollback]].\nUse centerpivot --centerpivot-source DIR --cosi FILE --target-version VERSION with a disposable two-worker lab.\nLifecycle groups (in execution order): " + strings.Join(lifecycleGroups, ", ")
 			c.Flags().StringVar(&l.cosi, "cosi", "", "local KVM COSI for a real A/B update")
+			c.Flags().StringVar(&l.centerpivot, "centerpivot-source", "", "Unbounded checkout for the two-worker Centerpivot rollout")
 			c.Flags().StringVar(&l.targetVersion, "target-version", "", "exact target IMAGE_VERSION")
 			c.Flags().BoolVar(&l.rollback, "rollback", false, "roll back after a successful A/B update")
 			c.Flags().BoolVar(&l.handoff, "handoff", false, "inject a failed stage, then switch request writers before retrying")
@@ -165,6 +194,7 @@ func command() *cobra.Command {
 			f.StringVar(&opts.Environment, "environment", "local", "local, azure or hybrid")
 			f.StringVar(&opts.Mode, "agent-mode", "container", "container or native")
 			f.BoolVar(&opts.ACLUpdates, "acl-updates", false, "opt into annotation-driven ACL updates at bootstrap")
+			f.IntVar(&opts.Workers, "workers", 1, "number of local workers (2 for a Centerpivot lab)")
 			f.StringVar(&opts.Image, "image", "", "local ACL qcow2")
 			f.StringVar(&opts.Location, "location", "westus2", "Azure region")
 			f.IntVar(&opts.TunnelMTU, "tunnel-mtu", 0, "hybrid WireGuard MTU (default: detect on first up)")
@@ -243,18 +273,24 @@ func (l *lab) run(c *cobra.Command, args []string, opts state, logFile bool) err
 		if action != "up" && action != "check" {
 			return errors.New("no environment; run flexacllab up first")
 		}
-		l.state = opts
+		l.state = &opts
+		if opts.Workers < 1 {
+			return errors.New("--workers must be 1 or 2")
+		}
 		l.Owner = randomID(16)
 		l.Root = l.dir
 		l.Expected = map[string]string{}
 	case err != nil:
 		return err
 	default:
-		if err = json.Unmarshal(data, &l.state); err != nil {
+		if err = json.Unmarshal(data, l.state); err != nil {
 			return fmt.Errorf("read state: %w", err)
 		}
 		if c.Flags().Changed("acl-updates") && opts.ACLUpdates != l.ACLUpdates {
 			return errors.New("--acl-updates differs from the installed configuration; use a fresh lab")
+		}
+		if c.Flags().Changed("workers") && opts.Workers != max(1, l.Workers) {
+			return errors.New("--workers differs from saved state; use a fresh lab")
 		}
 		for flag, pair := range map[string][2]string{
 			"environment": {opts.Environment, l.Environment},
@@ -341,6 +377,15 @@ func (l *lab) dispatch(action string, args []string, opts state) (err error) {
 	case "status":
 		defer l.access()
 	case "test":
+		if args[0] == "centerpivot" && len(args) == 1 {
+			return l.testCenterpivot()
+		}
+		if l.centerpivot != "" {
+			return errors.New("--centerpivot-source requires test centerpivot")
+		}
+		if l.Workers == 2 && args[0] != "smoke" {
+			return errors.New("use test centerpivot or test smoke on a two-worker lab")
+		}
 		if args[0] == "acl-update" && len(args) == 1 {
 			return l.testACLUpdate()
 		}
@@ -351,7 +396,7 @@ func (l *lab) dispatch(action string, args []string, opts state) (err error) {
 			return l.lifecycle(args[1:])
 		}
 		if args[0] != "smoke" || len(args) > 2 {
-			return errors.New("expected test smoke [TARGET], lifecycle [GROUP...] or acl-update")
+			return errors.New("expected test smoke [TARGET], lifecycle [GROUP...], acl-update or centerpivot")
 		}
 		args = args[1:]
 	}
@@ -369,6 +414,7 @@ func (l *lab) dispatch(action string, args []string, opts state) (err error) {
 	}
 	var result error
 	for _, t := range targets {
+		l := l.worker(t)
 		l.heading(l.node(t))
 		switch action {
 		case "start", "stop":
@@ -507,6 +553,7 @@ func (l *lab) up() error {
 	}
 	artifacts := map[selection]artifact{}
 	for _, t := range l.targets() {
+		l := l.worker(t)
 		l.heading(l.node(t))
 		sel := l.selected(t)
 		if err := l.resolveSource(sel); err != nil {
@@ -579,6 +626,14 @@ func (l *lab) down() error {
 }
 
 func (l *lab) downLocal() error {
+	if l.Workers == 2 {
+		if err := l.removeNebraska(); err != nil {
+			return fmt.Errorf("remove lab Nebraska: %w", err)
+		}
+		if err := l.worker("peer").stopVM(); err != nil {
+			return err
+		}
+	}
 	if l.Environment != "azure" {
 		if err := l.stopVM(); err != nil {
 			return err

@@ -389,7 +389,7 @@ func (l *lab) runningID(t string) (string, error) {
 // After a quick restart, SSH and a stale Node Ready condition can precede
 // both the agent service and its container. Bound the SSH probes as well.
 func (l *lab) waitAgentReady(t string) error {
-	want := l.Expected[t]
+	want := l.Expected[l.target(t)]
 	if want == "" {
 		return fmt.Errorf("no expected agent artifact for %s; run up first", t)
 	}
@@ -424,6 +424,7 @@ func (l *lab) upgrade(targets []string, sel selection) error {
 		return err
 	}
 	for _, t := range targets {
+		l := l.worker(t)
 		current, err := l.runningID(t)
 		if err != nil {
 			return err

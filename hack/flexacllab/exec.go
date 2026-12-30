@@ -140,6 +140,8 @@ func failureHint(stderr []byte) string {
 		{"ImagePullBackOff", "check registry access"},
 		{"x509:", "check the endpoint certificate and system time"},
 		{"no such host", "check DNS resolution"},
+		{"centerpivot may only name the Nebraska URL and an app ID of an allowed source", "Centerpivot source rejected by admission"},
+		{"only the lab Centerpivot controller can change the update request", "another writer rejected by admission"},
 	} {
 		if bytes.Contains(stderr, []byte(hint.match)) {
 			return hint.text

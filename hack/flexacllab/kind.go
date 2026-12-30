@@ -136,7 +136,26 @@ kubeadmConfigPatches:
 	return l.controller()
 }
 
-func (l *lab) tap() string    { return "t" + l.Owner[:12] }
+func (l *lab) tap() string {
+	if l.peer {
+		return "u" + l.Owner[:12]
+	}
+	return "t" + l.Owner[:12]
+}
+func (l *lab) workerIP() string {
+	if l.peer {
+		return "192.168.118.11"
+	}
+	return workerIP
+}
+
+func (l *lab) links() []string {
+	names := []string{l.veth(), "t" + l.Owner[:12]}
+	if l.Workers == 2 {
+		names = append(names, l.worker("peer").tap())
+	}
+	return append(names, l.bridge())
+}
 func (l *lab) bridge() string { return "b" + l.Owner[:12] }
 func (l *lab) veth() string   { return "v" + l.Owner[:12] }
 func (l *lab) checkLink(name string) (bool, error) {
@@ -198,23 +217,28 @@ func (l *lab) linkKind() error {
 		return errors.New("kind control plane stopped; start the saved Podman container")
 	}
 	peer := "p" + l.Owner[:12]
-	for _, link := range []struct{ name, create string }{
-		{l.bridge(), "link add " + l.bridge() + " type bridge"},
-		{l.tap(), "tuntap add dev " + l.tap() + " mode tap user " + strconv.Itoa(os.Getuid())},
-		{l.veth(), "link add " + l.veth() + " type veth peer name " + peer},
-	} {
-		found, err := l.checkLink(link.name)
+	links := l.links()
+	slices.Reverse(links)
+	for _, name := range links {
+		found, err := l.checkLink(name)
 		if err != nil {
 			return err
 		}
 		var cmds []string
 		if !found {
-			cmds = append(cmds, link.create, "link set "+link.name+" alias "+l.Owner)
+			create := "tuntap add dev " + name + " mode tap user " + strconv.Itoa(os.Getuid())
+			switch name {
+			case l.bridge():
+				create = "link add " + name + " type bridge"
+			case l.veth():
+				create = "link add " + name + " type veth peer name " + peer
+			}
+			cmds = append(cmds, create, "link set "+name+" alias "+l.Owner)
 		}
-		if link.name != l.bridge() {
-			cmds = append(cmds, "link set "+link.name+" master "+l.bridge())
+		if name != l.bridge() {
+			cmds = append(cmds, "link set "+name+" master "+l.bridge())
 		}
-		cmds = append(cmds, "link set "+link.name+" up")
+		cmds = append(cmds, "link set "+name+" up")
 		for _, cmd := range cmds {
 			if _, err = l.sudo(strings.Fields("ip " + cmd)...); err != nil {
 				return err
@@ -284,7 +308,7 @@ func (l *lab) kindDown() error {
 			return err
 		}
 	}
-	for _, name := range []string{l.veth(), l.tap(), l.bridge()} {
+	for _, name := range l.links() {
 		found, err := l.checkLink(name)
 		if err != nil {
 			return err
@@ -387,7 +411,7 @@ func (l *lab) approveServingCertificate() error {
 		if len(item.Status.Conditions) != 0 || item.Spec.Username != "system:node:"+name {
 			continue
 		}
-		if !validServingRequest(item.Spec, name) {
+		if !validServingRequest(item.Spec, name, l.workerIP()) {
 			return fmt.Errorf("unexpected serving identity on CSR %s; inspect before approval", item.Name)
 		}
 		if _, err = l.kubectl("certificate", "approve", item.Name); err != nil {
@@ -397,7 +421,7 @@ func (l *lab) approveServingCertificate() error {
 	return nil
 }
 
-func validServingRequest(spec certificates.CertificateSigningRequestSpec, node string) bool {
+func validServingRequest(spec certificates.CertificateSigningRequestSpec, node, ip string) bool {
 	if spec.SignerName != certificates.KubeletServingSignerName || spec.Username != "system:node:"+node || !slices.Contains(spec.Usages, certificates.UsageServerAuth) {
 		return false
 	}
@@ -415,7 +439,7 @@ func validServingRequest(spec certificates.CertificateSigningRequestSpec, node s
 	req, err := x509.ParseCertificateRequest(block.Bytes)
 	return err == nil && req.CheckSignature() == nil && req.Subject.CommonName == spec.Username &&
 		slices.Equal(req.Subject.Organization, []string{"system:nodes"}) && slices.Equal(req.DNSNames, []string{node}) &&
-		len(req.IPAddresses) == 1 && req.IPAddresses[0].String() == workerIP && len(req.URIs) == 0 && len(req.EmailAddresses) == 0
+		len(req.IPAddresses) == 1 && req.IPAddresses[0].String() == ip && len(req.URIs) == 0 && len(req.EmailAddresses) == 0
 }
 
 func (l *lab) localConfig() (string, error) {
@@ -453,7 +477,7 @@ func (l *lab) localConfig() (string, error) {
   },
   "components": {"kubernetes": %q}, "networking": {"dnsServiceIP": %q},
   "node": {"kubelet": {"clusterFQDN": "%s:6443", "caCertData": %q, "nodeIP": %q}}
-}`, zeroID, zeroID, pool, token, id, name, proxy, version, dns, apiIP, ca, workerIP), nil
+}`, zeroID, zeroID, pool, token, id, name, proxy, version, dns, apiIP, ca, l.workerIP()), nil
 }
 
 func (l *lab) localClusterID() string {

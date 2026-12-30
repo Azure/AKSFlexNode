@@ -130,8 +130,52 @@ Failures leave the VM, Node and outstanding request available for inspection.
 The temporary server stops when the command exits. A failed drain or commit
 can leave the Node cordoned. Diagnose before retrying; use `down` and a fresh
 lab if the servicing outcome is unknown. If interrupted during a reboot,
-verify cleanup of `flexacllab.crt` under `/etc/pki/ca-trust/source/anchors`
-and `flexacllab.pem` under `/etc/pki/tls/certs` or discard the guest.
+verify cleanup of the lab's `facl-*.crt` under `/etc/pki/ca-trust/source/anchors`
+and `facl-*.pem` under `/etc/pki/tls/certs` or discard the guest.
+
+## Centerpivot rollout
+
+Use a separate disposable local lab with two containerized workers. Each has
+its own QEMU disk, UEFI variables, UUID, bridge address and SSH forwarding
+port. Both join one kind control plane. Allow eight vCPUs and 8 GiB for the
+guests in addition to kind and the builds. Use a trusted Unbounded checkout
+with the [independent Centerpivot installer](https://github.com/Azure/unbounded/stack/1357).
+The lab builds that checkout's controller and uses its renderer and Machine CRD.
+
+```sh
+make flexacllab
+export PATH="$PWD/hack/bin:$PATH"
+podman build -t localhost/acl-e2e-nebraska:412ae9fceb21 -f hack/flexacllab/Containerfile.nebraska hack/flexacllab
+flexacllab --state-dir .flexacllab-fleet up --workers 2 --acl-updates --image ./acl-20261128.1.qcow2
+flexacllab --state-dir .flexacllab-fleet test smoke all
+flexacllab --state-dir .flexacllab-fleet test centerpivot \
+  --centerpivot-source ../unbounded --cosi ./acl-20261129.1.cosi \
+  --target-version 3.20261129.1 --log-file
+flexacllab --state-dir .flexacllab-fleet down
+```
+
+This scenario uses real Centerpivot, node-info, Nebraska, PostgreSQL and
+Trident. It creates Machine inventory for the local controller's goals in
+place of AKS-RP publication. Nebraska allocates a test application ID. The
+admin endpoint is loopback-only. Guests and Centerpivot share one HTTPS
+endpoint on the lab bridge (`192.168.118.1`) for Omaha and COSI downloads.
+Leave `192.168.118.0/24` free on the workstation. No production catalog or
+AKS subscription is needed.
+
+The installer uses `acl.azure.com`. The lab verifies admission with server
+dry runs, enrolls both Machines in a paused policy, and places one workload
+replica on each worker with a PodDisruptionBudget of one available replica.
+It then allows one unavailable worker. Only Centerpivot writes update
+requests. After the first stage request the lab pauses admission. The
+active worker must finish while the other stays idle through a full policy
+check interval. The lab resumes the rollout, observes requests, commits, Machine progress and workload
+availability, pauses the policy, and checks both boots, identities, cleanup,
+workload logs and Nebraska completion.
+
+Run this once per fresh lab. On failure, inspect `local` and `peer` with
+`inspect`, `ssh` and `logs` and use the lab kubeconfig for controller logs
+and Machine status. The test stops the temporary server when it exits.
+After inspection, use `down` to discard the cluster and both workers.
 
 ## Prerequisites
 

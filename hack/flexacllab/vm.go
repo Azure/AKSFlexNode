@@ -94,7 +94,7 @@ func (l *lab) ignition(target string) ([]byte, error) {
 		system["units"] = append(units, map[string]any{"name": "waagent.service", "mask": true})
 		add("/etc/systemd/network/10-flex-user.network", "[Match]\nMACAddress=52:54:00:12:34:56\n[Network]\nDHCP=ipv4\n")
 		if l.Environment == "local" {
-			add("/etc/systemd/network/10-flex-cluster.network", "[Match]\nMACAddress=52:54:00:12:34:57\n[Network]\nAddress="+workerIP+"/24\n")
+			add("/etc/systemd/network/10-flex-cluster.network", "[Match]\nMACAddress="+l.clusterMAC()+"\n[Network]\nAddress="+l.workerIP()+"/24\n")
 		}
 	}
 	storage["files"] = files
@@ -103,10 +103,36 @@ func (l *lab) ignition(target string) ([]byte, error) {
 
 func (l *lab) vmUUID() string {
 	s := l.Owner
+	if l.peer {
+		if s[0] == '0' {
+			s = "1" + s[1:]
+		} else {
+			s = "0" + s[1:]
+		}
+	}
 	return strings.Join([]string{s[:8], s[8:12], s[12:16], s[16:20], s[20:]}, "-")
 }
+
+func (l *lab) clusterMAC() string {
+	if l.peer {
+		return "52:54:00:12:34:58"
+	}
+	return "52:54:00:12:34:57"
+}
+func (l *lab) vmFile(name string) string {
+	if l.peer {
+		name = "peer-" + name
+	}
+	return l.file(name)
+}
+func (l *lab) sshPort() *int {
+	if l.peer {
+		return &l.PeerPort
+	}
+	return &l.Port
+}
 func (l *lab) vmPID() (int, error) {
-	raw, err := os.ReadFile(l.file("qemu.pid"))
+	raw, err := os.ReadFile(l.vmFile("qemu.pid"))
 	if errors.Is(err, os.ErrNotExist) {
 		return 0, nil
 	}
@@ -125,7 +151,7 @@ func (l *lab) vmPID() (int, error) {
 		return 0, err
 	}
 	argv := strings.Split(string(data), "\x00")
-	if !strings.HasSuffix(argv[0], "qemu-system-x86_64") || !slices.Contains(argv, l.file("qemu.pid")) || !slices.Contains(argv, l.vmUUID()) {
+	if !strings.HasSuffix(argv[0], "qemu-system-x86_64") || !slices.Contains(argv, l.vmFile("qemu.pid")) || !slices.Contains(argv, l.vmUUID()) {
 		return 0, errors.New("PID does not belong to this VM; check qemu.pid")
 	}
 	return pid, nil
@@ -139,16 +165,16 @@ func (l *lab) startVM() error {
 	if err != nil {
 		return err
 	}
-	disk := l.file("disk.qcow2")
+	disk := l.vmFile("disk.qcow2")
 	if _, err = os.Stat(disk); errors.Is(err, os.ErrNotExist) {
-		if _, err := os.Stat(l.file("booted")); err == nil {
+		if _, err := os.Stat(l.vmFile("booted")); err == nil {
 			return errors.New("VM disk disappeared after first boot; run down before recreating")
 		}
 		if _, err = l.cmd("qemu-img", "create", "-f", "qcow2", "-F", "qcow2", "-b", l.Image, disk); err != nil {
 			return err
 		}
 	}
-	if _, err = os.Stat(l.file("booted")); errors.Is(err, os.ErrNotExist) {
+	if _, err = os.Stat(l.vmFile("booted")); errors.Is(err, os.ErrNotExist) {
 		info, err := l.cmd("qemu-img", "info", "--output=json", disk)
 		if err != nil {
 			return err
@@ -165,7 +191,7 @@ func (l *lab) startVM() error {
 			}
 		}
 	}
-	nvram := l.file("vars.fd")
+	nvram := l.vmFile("vars.fd")
 	if _, err = os.Stat(nvram); errors.Is(err, os.ErrNotExist) {
 		data, err := os.ReadFile(vars) // #nosec G304 -- fixed OVMF search paths
 		if err != nil {
@@ -176,7 +202,8 @@ func (l *lab) startVM() error {
 		}
 	}
 	// The old forwarding port may now belong to another process.
-	listener, err := net.Listen("tcp4", "127.0.0.1:"+strconv.Itoa(l.Port))
+	port := l.sshPort()
+	listener, err := net.Listen("tcp4", "127.0.0.1:"+strconv.Itoa(*port))
 	if errors.Is(err, syscall.EADDRINUSE) {
 		listener, err = net.Listen("tcp4", "127.0.0.1:0")
 	}
@@ -188,20 +215,25 @@ func (l *lab) startVM() error {
 	if !ok {
 		return errors.New("cannot allocate local SSH port")
 	}
-	if l.Port != addr.Port {
-		l.Port = addr.Port
+	if *port != addr.Port {
+		*port = addr.Port
 		if err = l.save(); err != nil {
 			return err
 		}
 	}
-	args := []string{"qemu-system-x86_64", "-name", l.name(), "-uuid", l.vmUUID(), "-machine", "q35", "-accel", "kvm", "-cpu", "host", "-m", "4096", "-smp", "4",
+	name := l.name()
+	if l.peer {
+		name = l.node("local")
+	}
+	serial := l.path("logs/" + name + "-serial.log")
+	args := []string{"qemu-system-x86_64", "-name", name, "-uuid", l.vmUUID(), "-machine", "q35", "-accel", "kvm", "-cpu", "host", "-m", "4096", "-smp", "4",
 		"-drive", "if=pflash,unit=0,format=raw,readonly=on,file=" + code, "-drive", "if=pflash,unit=1,format=raw,file=" + nvram,
-		"-drive", "if=virtio,format=qcow2,file=" + disk, "-display", "none", "-daemonize", "-pidfile", l.file("qemu.pid"),
-		"-chardev", "file,id=serial0,append=on,path=" + l.path("logs/"+l.name()+"-serial.log"), "-serial", "chardev:serial0"}
+		"-drive", "if=virtio,format=qcow2,file=" + disk, "-display", "none", "-daemonize", "-pidfile", l.vmFile("qemu.pid"),
+		"-chardev", "file,id=serial0,append=on,path=" + serial, "-serial", "chardev:serial0"}
 	if err = os.MkdirAll(l.path("logs"), 0700); err != nil {
 		return err
 	}
-	log, err := os.OpenFile(l.path("logs/"+l.name()+"-serial.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	log, err := os.OpenFile(filepath.Clean(serial), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
@@ -214,11 +246,11 @@ func (l *lab) startVM() error {
 		subnet = "192.168.111.0/24"
 		host = "192.168.111.2"
 	}
-	args = append(args, "-nic", fmt.Sprintf("user,model=virtio-net-pci,mac=52:54:00:12:34:56,net=%s,hostfwd=tcp:127.0.0.1:%d-:22", subnet, l.Port))
+	args = append(args, "-nic", fmt.Sprintf("user,model=virtio-net-pci,mac=52:54:00:12:34:56,net=%s,hostfwd=tcp:127.0.0.1:%d-:22", subnet, *port))
 	if l.Environment == "local" {
-		args = append(args, "-nic", "tap,model=virtio-net-pci,mac=52:54:00:12:34:57,ifname="+l.tap()+",script=no,downscript=no")
+		args = append(args, "-nic", "tap,model=virtio-net-pci,mac="+l.clusterMAC()+",ifname="+l.tap()+",script=no,downscript=no")
 	}
-	if _, err = os.Stat(l.file("booted")); errors.Is(err, os.ErrNotExist) {
+	if _, err = os.Stat(l.vmFile("booted")); errors.Is(err, os.ErrNotExist) {
 		data, err := l.ignition("local")
 		if err != nil {
 			return err
@@ -244,9 +276,9 @@ func (l *lab) startVM() error {
 		return err
 	}
 	if err = l.waitSSH("local"); err != nil {
-		return fmt.Errorf("check %s: %w", l.path("logs/"+l.name()+"-serial.log"), err)
+		return fmt.Errorf("check %s: %w", serial, err)
 	}
-	return os.WriteFile(l.file("booted"), nil, 0600)
+	return os.WriteFile(l.vmFile("booted"), nil, 0600)
 }
 
 func (l *lab) stopVM() error {
@@ -279,7 +311,7 @@ func (l *lab) stopVM() error {
 }
 
 func (l *lab) sshArgs(t string) []string {
-	host, port := "127.0.0.1", l.Port
+	host, port := "127.0.0.1", *l.sshPort()
 	if t == "azure" {
 		host, port = l.AzureIP, 22
 	}
@@ -308,7 +340,7 @@ func (l *lab) waitSSH(t string) error {
 	return l.wait(6*time.Minute, func() error { _, err := l.remote(t, "sudo -n true"); return err })
 }
 func (l *lab) power(t string, start bool) error {
-	if t == "local" {
+	if t == "local" || t == "peer" {
 		if !start {
 			return l.stopVM()
 		}
