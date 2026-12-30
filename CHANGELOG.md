@@ -9,7 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - Fix Azure Arc managed identity discovery during bootstrap and ARM Machine registration for the containerized agent on Azure Container Linux.
-- Confine worker-rootfs NPD installation and agent binary staging to the worker filesystem. Online provisioning reinstalls NPD instead of executing the worker binary on the host to check its version.
+- Confine worker-rootfs NPD installation and agent binary staging to the worker filesystem to prevent symlink-escaping writes and FIFO stalls.
 
 ## [0.6.0] - 2026-12-18
 

@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"strings"
 
+	utilexec "k8s.io/utils/exec"
+
 	"github.com/Azure/AKSFlexNode/pkg/config"
 	"github.com/Azure/AKSFlexNode/pkg/utils/utilhost"
 	"github.com/Azure/AKSFlexNode/pkg/utils/utilio"
@@ -74,6 +76,10 @@ func Download(log *slog.Logger, cfg *config.Config, root isolation.NodeRoot) pha
 func (t *downloadTask) Name() string { return "download-npd" }
 
 func (t *downloadTask) Do(ctx context.Context) error {
+	if versionMatch(t.root.Path(npdBinaryPath), t.version) {
+		return nil // already installed at correct version
+	}
+
 	root, binaryPath, err := utilio.OpenNodePath(t.root, npdBinaryPath)
 	if err != nil {
 		return fmt.Errorf("open npd binary path: %w", err)
@@ -162,4 +168,15 @@ func Preflight(cfg *config.Config) []preflight.Checker {
 			},
 		},
 	}
+}
+
+func versionMatch(hostBinaryPath, expectedVersion string) bool {
+	if !utilio.IsExecutable(hostBinaryPath) {
+		return false
+	}
+	output, err := utilexec.New().Command(hostBinaryPath, "--version").Output()
+	if err != nil {
+		return false
+	}
+	return strings.Contains(string(output), expectedVersion)
 }
