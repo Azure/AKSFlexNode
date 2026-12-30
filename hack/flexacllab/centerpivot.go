@@ -34,11 +34,15 @@ spec:
       apiVersions: ["v1"]
       operations: ["CREATE", "UPDATE"]
       resources: ["nodes"]
+  matchConditions:
+  - name: flex-worker
+    expression: "object.metadata.name in ['WORKER_A', 'WORKER_B']"
   validations:
   - expression: >-
       request.userInfo.username == 'system:serviceaccount:unbounded-system:centerpivot' ||
+      (oldObject == null ? !('acl.azure.com/update-request' in object.metadata.?annotations.orValue({})) :
       object.metadata.?annotations.orValue({})[?'acl.azure.com/update-request'] ==
-      oldObject.?metadata.?annotations.orValue({})[?'acl.azure.com/update-request']
+      oldObject.metadata.?annotations.orValue({})[?'acl.azure.com/update-request'])
     message: only the lab Centerpivot controller can change the update request
 ---
 apiVersion: admissionregistration.k8s.io/v1
@@ -46,10 +50,7 @@ kind: ValidatingAdmissionPolicyBinding
 metadata: {name: flexacllab-update-writer}
 spec:
   policyName: flexacllab-update-writer
-  validationActions: [Deny]
-  matchResources:
-    objectSelector:
-      matchLabels: {flexacllab.azure.com/worker: "true"}`
+  validationActions: [Deny]`
 
 type pivotRun struct {
 	*lab
@@ -113,6 +114,19 @@ func (l *lab) testCenterpivot() (result error) {
 	if out, err := l.kubectl("get", "clusterrole/centerpivot", "namespace/"+pivotNS, "--ignore-not-found", "-oname"); err != nil || out != "" {
 		return errors.New("expected an unused Centerpivot installation and namespace; use a fresh lab")
 	}
+	if err = p.checkFleetNetwork(); err != nil {
+		return err
+	}
+	ops, err := l.kubectl("get", "--raw", "/apis/unbounded-cloud.io/v1alpha3/machineoperations")
+	if err != nil {
+		return fmt.Errorf("require v1alpha3 MachineOperations for maintenance coordination: %w", err)
+	}
+	for _, op := range gjson.Get(ops, "items").Array() {
+		phase := op.Get("status.phase").String()
+		if _, ok := p.before[op.Get("spec.machineRef").String()]; ok && phase != "Complete" && phase != "Failed" {
+			return errors.New("finish outstanding MachineOperations before enrollment")
+		}
+	}
 	if err = l.step("Build and distribute Centerpivot", p.build); err != nil {
 		return err
 	}
@@ -151,6 +165,29 @@ func (l *lab) testCenterpivot() (result error) {
 	if err = p.backend.publish(l.ctx, server); err != nil {
 		return err
 	}
+	for _, w := range p.workers {
+		if _, err = w.remote("local", "curl -fsSI --max-time 15 "+quote(server.url+"/target.cosi")+" >/dev/null"); err != nil {
+			return fmt.Errorf("worker %s cannot reach the lab HTTPS endpoint: %w", w.node("local"), err)
+		}
+	}
+	// Freeze the writer before removing the test backend, including on
+	// failure. A graceful pause alone allows a staged update to finalize.
+	defer func() {
+		cleanup := *l
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(l.ctx), 2*time.Minute)
+		defer cancel()
+		cleanup.ctx = ctx
+		out, err := cleanup.kubectl("-n", pivotNS, "get", "deployment/centerpivot", "--ignore-not-found", "-oname")
+		if err == nil && out != "" {
+			_, err = cleanup.kubectl("-n", pivotNS, "scale", "deployment/centerpivot", "--replicas=0")
+			if err == nil {
+				_, err = cleanup.kubectl("-n", pivotNS, "wait", "--for=delete", "pod", "-l", "app.kubernetes.io/name=centerpivot", "--timeout=90s")
+			}
+		}
+		if err != nil {
+			result = errors.Join(result, fmt.Errorf("stop lab controller: %w", err))
+		}
+	}()
 	if err = l.step("Admission and paused rollout", p.installPivot); err != nil {
 		return err
 	}
@@ -161,6 +198,16 @@ func (l *lab) testCenterpivot() (result error) {
 		return err
 	}
 	return l.step("Boot and Nebraska evidence", p.verify)
+}
+
+func (p *pivotRun) checkFleetNetwork() error {
+	for _, args := range [][]string{{"-j", "route", "show", "table", "all", "root", "192.168.118.0/24"}, {"-j", "addr", "show", "to", "192.168.118.0/24"}} {
+		raw, err := p.cmd(append([]string{"ip"}, args...)...)
+		if err != nil || !gjson.Parse(raw).IsArray() || len(gjson.Parse(raw).Array()) != 0 {
+			return errors.New("lab bridge range 192.168.118.0/24 already in use or could not be checked")
+		}
+	}
+	return nil
 }
 
 func (p *pivotRun) build() error {
@@ -254,7 +301,7 @@ func (p *pivotRun) installPivot() error {
 	if err = p.setBudget(0); err != nil {
 		return err
 	}
-	if _, err = p.apply(singleWriter); err != nil {
+	if _, err = p.apply(strings.NewReplacer("WORKER_A", p.node("local"), "WORKER_B", p.node("peer")).Replace(singleWriter)); err != nil {
 		return fmt.Errorf("install single writer admission: %w", err)
 	}
 	for _, w := range p.workers {
@@ -282,6 +329,9 @@ func (p *pivotRun) installPivot() error {
 		}
 	}
 	if err = p.checkAdmission(); err != nil {
+		return err
+	}
+	if err = p.checkControllerTLS(); err != nil {
 		return err
 	}
 	for _, w := range p.workers {
@@ -337,21 +387,50 @@ func (p *pivotRun) installPivot() error {
 	return nil
 }
 
+func (p *pivotRun) checkControllerTLS() error {
+	probe := `apiVersion: v1
+kind: Pod
+metadata: {name: flex-omaha-probe, namespace: unbounded-system}
+spec:
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  nodeName: ` + p.name() + `-control-plane
+  containers:
+  - name: probe
+    image: docker.io/curlimages/curl:8.17.0@sha256:43ebaa53d3806db6b1ce4353b6b26ae638ec1c167ee351524b05690f988bb20d
+    args: ["--fail", "--head", "--max-time", "20", "--cacert", "/trust/ca.crt", "` + p.server.url + `/target.cosi"]
+    volumeMounts: [{name: trust, mountPath: /trust, readOnly: true}]
+  volumes:
+  - name: trust
+    configMap: {name: flex-ca}`
+	if _, err := p.kubeInput(probe, "create", "-f", "-"); err != nil {
+		return err
+	}
+	if _, err := p.kubectl("-n", pivotNS, "wait", "--for=jsonpath={.status.phase}=Succeeded", "pod/flex-omaha-probe", "--timeout=150s"); err != nil {
+		return fmt.Errorf("verify HTTPS from the controller network; inspect flex-omaha-probe: %w", err)
+	}
+	return nil
+}
+
 func (p *pivotRun) checkAdmission() error {
 	// The authorized request must be accepted and a different application
 	// denied under exactly the service account the controller will use.
 	return p.wait(time.Minute, func() error {
 		for _, check := range []struct {
-			app        string
-			controller bool
-			rejection  string
+			app       string
+			as        string
+			rejection string
 		}{
-			{p.backend.app, true, ""}, {"other", true, "Centerpivot source rejected by admission"}, {p.backend.app, false, "another writer rejected by admission"},
+			{p.backend.app, "controller", ""}, {"other", "controller", "Centerpivot source rejected by admission"},
+			{p.backend.app, "admin", "another writer rejected by admission"}, {p.backend.app, "worker", "another writer rejected by admission"},
 		} {
 			request := fmt.Sprintf(`{"server":"%s/v1/update","appId":"%s"}`, p.server.url, check.app)
 			args := []string{"annotate", "node", p.node("local"), requestKey + "=" + request, "--dry-run=server"}
-			if check.controller {
+			switch check.as {
+			case "controller":
 				args = append(args, "--as=system:serviceaccount:"+pivotNS+":centerpivot")
+			case "worker":
+				args = append(args, "--as=system:node:"+p.node("local"), "--as-group=system:nodes", "--as-group=system:authenticated")
 			}
 			_, err := p.kubectl(args...)
 			if check.rejection == "" && err != nil {

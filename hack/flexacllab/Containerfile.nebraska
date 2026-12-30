@@ -1,7 +1,7 @@
 # Pinned to the first upstream build with the package labels Trident needs.
 # This is only for the disposable lab. See the Unbounded ACL suite's nebraska.py.
-FROM docker.io/library/golang:1.27.5-trixie AS build
-ADD https://github.com/flatcar/nebraska/archive/412ae9fceb211efba5005afe7d259ec742b34628.tar.gz /nebraska.tar.gz
+FROM docker.io/library/golang:1.27.4-trixie@sha256:0265811751813d84b20ece57dc7af6c2f9832595c5e8dc3d138f05aca9f9bf28 AS build
+ADD --checksum=sha256:7b381cb8795431d7cb131c58ea4b4d5ce9acd5aa7ae9fbe72760ea0010cf2525 https://codeload.github.com/flatcar/nebraska/tar.gz/412ae9fceb211efba5005afe7d259ec742b34628 /nebraska.tar.gz
 WORKDIR /src
 RUN tar -xzf /nebraska.tar.gz --strip-components=1
 WORKDIR /src/backend

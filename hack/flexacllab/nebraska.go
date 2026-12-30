@@ -22,6 +22,8 @@ import (
 // Matches the upstream integration suite's package-label capable Nebraska.
 const nebraskaImage = "localhost/acl-e2e-nebraska:412ae9fceb21"
 
+const postgresImage = "docker.io/library/postgres@sha256:1d5b02d3a9941fbd52437db4107f8c52d6297dac553ca1e5c299ebb3756b4857"
+
 type nebraska struct {
 	base       string
 	app, group string
@@ -50,7 +52,7 @@ func (l *lab) startNebraska() (*nebraska, error) {
 	if err != nil {
 		return nil, err
 	}
-	db, err := l.cmd("podman", "run", "-d", "--pod", pod, "-e", "POSTGRES_HOST_AUTH_METHOD=trust", "-e", "POSTGRES_DB=nebraska", "docker.io/library/postgres:16-alpine", "postgres", "-c", "listen_addresses=127.0.0.1")
+	db, err := l.cmd("podman", "run", "-d", "--pod", pod, "-e", "POSTGRES_HOST_AUTH_METHOD=trust", "-e", "POSTGRES_DB=nebraska", postgresImage, "postgres", "-c", "listen_addresses=127.0.0.1")
 	if err != nil {
 		return nil, err
 	}

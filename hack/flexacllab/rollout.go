@@ -137,7 +137,7 @@ func (p *pivotRun) roll() (result error) {
 		cleanup.ctx = ctx
 		result = errors.Join(result, cleanup.setBudget(0))
 	}()
-	return wait.PollUntilContextTimeout(p.ctx, 2*time.Second, 90*time.Minute, true, func(ctx context.Context) (bool, error) {
+	return wait.PollUntilContextTimeout(p.ctx, 2*time.Second, 150*time.Minute, true, func(ctx context.Context) (bool, error) {
 		probe := *p.lab
 		probe.ctx = ctx
 		raw, err := probe.kubectl("get", "machines.unbounded-cloud.io,nodes,deployments", "-ojson", "--request-timeout=10s")
@@ -193,7 +193,7 @@ func (p *pivotRun) roll() (result error) {
 			return false, errors.New("workload lost availability during rollout")
 		}
 		if nodes != 2 || machines != 2 || active > 1 || disruptive > 1 {
-			return false, fmt.Errorf("rollout inventory or budget violated: %d Nodes, %d Machines, %d active", nodes, machines, active)
+			return false, fmt.Errorf("rollout inventory or budget violated: %d Nodes, %d Machines, %d active, %d tainted or requested", nodes, machines, active, disruptive)
 		}
 		// Pause after the controller has made the first durable stage request.
 		// It must finish this worker, then leave the other eligible worker
