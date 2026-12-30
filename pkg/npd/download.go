@@ -3,11 +3,9 @@ package npd
 import (
 	"context"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"strings"
-	"syscall"
 
 	"github.com/Azure/AKSFlexNode/pkg/config"
 	"github.com/Azure/AKSFlexNode/pkg/utils/utilhost"
@@ -185,15 +183,6 @@ func versionMatchInRoot(root *os.Root, binaryPath, expectedVersion string) bool 
 	if err != nil {
 		return false
 	}
-	stamp, err := root.OpenFile(binaryPath+".version", os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return false
-	}
-	defer stamp.Close() //nolint:errcheck // version check is best effort
-	info, err = stamp.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		return false
-	}
-	content, err := io.ReadAll(io.LimitReader(stamp, 256))
+	content, err := utilio.ReadRegularFileInRoot(root, binaryPath+".version", 256)
 	return err == nil && string(content) == fmt.Sprintf("%s\n%x\n", expectedVersion, digest)
 }

@@ -87,6 +87,35 @@ func TestSHA256RegularFileInRootRejectsFIFO(t *testing.T) {
 	if _, err := SHA256RegularFileInRoot(root, "agent", 1024); err == nil {
 		t.Fatal("accepted a FIFO as an executable")
 	}
+	if _, err := ReadRegularFileInRoot(root, "agent", 1024); err == nil {
+		t.Fatal("read a FIFO as a regular file")
+	}
+}
+
+func TestReadRegularFileInRoot(t *testing.T) {
+	t.Parallel()
+	dir, outside := t.TempDir(), t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := root.WriteFile("regular", []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Symlink(outside, "escape"); err != nil {
+		t.Fatal(err)
+	}
+	content, err := ReadRegularFileInRoot(root, "regular", 4)
+	if err != nil || string(content) != "data" {
+		t.Fatalf("regular file = %q, %v", content, err)
+	}
+	if _, err := ReadRegularFileInRoot(root, "regular", 3); !errors.Is(err, ErrFileTooLarge) {
+		t.Fatalf("oversized file error = %v", err)
+	}
+	if _, err := ReadRegularFileInRoot(root, "escape", 4); err == nil {
+		t.Fatal("read through escaping symlink")
+	}
 }
 
 func TestWriteFileInRoot(t *testing.T) {

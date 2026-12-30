@@ -6,11 +6,9 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
-	"syscall"
 	"text/template"
 
 	"github.com/Azure/AKSFlexNode/pkg/config"
@@ -89,22 +87,13 @@ func (t *startTask) ensureServiceFile() (updated bool, err error) {
 	}
 	defer root.Close() //nolint:errcheck // read/write result is authoritative
 
-	file, err := root.OpenFile(servicePath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	current, err := utilio.ReadRegularFileInRoot(root, servicePath, 64<<10)
 	switch {
-	case errors.Is(err, os.ErrNotExist):
+	case errors.Is(err, os.ErrNotExist), errors.Is(err, utilio.ErrFileTooLarge):
 		// fall through to create
 	case err != nil:
 		return false, err
 	default:
-		info, statErr := file.Stat()
-		if statErr != nil || !info.Mode().IsRegular() {
-			_ = file.Close()
-			return false, fmt.Errorf("npd service is not a regular file: %v", statErr)
-		}
-		current, readErr := io.ReadAll(io.LimitReader(file, 64<<10))
-		if err := errors.Join(readErr, file.Close()); err != nil {
-			return false, err
-		}
 		if bytes.Equal(bytes.TrimSpace(current), bytes.TrimSpace(buf.Bytes())) {
 			return false, nil
 		}

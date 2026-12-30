@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -101,7 +102,7 @@ func WriteFileInRoot(root *os.Root, filename string, content []byte, perm os.Fil
 
 // InstallFileInRoot streams a file into a worker rootfs without following paths outside it.
 func InstallFileInRoot(root *os.Root, filename string, r io.Reader, perm os.FileMode, maxBytes int64) error {
-	if maxBytes <= 0 {
+	if maxBytes <= 0 || maxBytes == math.MaxInt64 {
 		return fmt.Errorf("invalid maxBytes: %d", maxBytes)
 	}
 	if err := root.MkdirAll(filepath.Dir(filename), 0o750); err != nil {
@@ -126,21 +127,54 @@ func InstallFileInRoot(root *os.Root, filename string, r io.Reader, perm os.File
 	return root.Rename(tmp, filename)
 }
 
+func openRegularFileInRoot(root *os.Root, filename string) (*os.File, error) {
+	file, err := root.OpenFile(filename, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		_ = file.Close()
+		return nil, fmt.Errorf("%s is not a regular file", filename)
+	}
+	return file, nil
+}
+
+// ReadRegularFileInRoot reads a size-limited worker file without blocking on special files.
+func ReadRegularFileInRoot(root *os.Root, filename string, maxBytes int64) ([]byte, error) {
+	if maxBytes <= 0 || maxBytes == math.MaxInt64 {
+		return nil, fmt.Errorf("invalid maxBytes: %d", maxBytes)
+	}
+	file, err := openRegularFileInRoot(root, filename)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close() //nolint:errcheck // read result is authoritative
+	content, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(content)) > maxBytes {
+		return nil, fmt.Errorf("%w: %s exceeds limit %d", ErrFileTooLarge, filename, maxBytes)
+	}
+	return content, nil
+}
+
 // SHA256RegularFileInRoot rejects special files before reading worker-controlled content.
 func SHA256RegularFileInRoot(root *os.Root, filename string, maxBytes int64) ([sha256.Size]byte, error) {
 	var digest [sha256.Size]byte
-	file, err := root.OpenFile(filename, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if maxBytes <= 0 || maxBytes == math.MaxInt64 {
+		return digest, fmt.Errorf("invalid maxBytes: %d", maxBytes)
+	}
+	file, err := openRegularFileInRoot(root, filename)
 	if err != nil {
 		return digest, err
 	}
 	defer file.Close() //nolint:errcheck // read result is authoritative
-	info, err := file.Stat()
-	if err != nil {
-		return digest, err
-	}
-	if !info.Mode().IsRegular() {
-		return digest, fmt.Errorf("%s is not a regular file", filename)
-	}
 	hasher := sha256.New()
 	n, err := io.Copy(hasher, io.LimitReader(file, maxBytes+1))
 	if err != nil {
