@@ -334,24 +334,32 @@ func (p *pivotRun) installPivot() error {
 	if err = p.checkControllerTLS(); err != nil {
 		return err
 	}
+	// DaemonSet readiness can precede the first successful Node patch. Check
+	// the whole inventory before enrolling even the first Machine.
 	for _, w := range p.workers {
 		name := w.node("local")
-		if err = p.wait(time.Minute, func() error {
+		if err = p.wait(5*time.Minute, func() error {
 			raw, err := p.kubectl("get", "node", name, "-ojson")
 			if err != nil {
 				return err
 			}
 			info := gjson.Get(raw, "metadata.annotations").Map()[pivotPrefix+"agent-info"].String()
 			id := gjson.Get(info, "machineId").String()
-			if !uuid.MatchString(id) || p.ids[id] || gjson.Get(info, "currentVersion").String() != p.before[name].version {
-				return fmt.Errorf("missing or duplicate node-info identity for %s", name)
+			if !uuid.MatchString(id) || gjson.Get(info, "currentVersion").String() != p.before[name].version || gjson.Get(raw, "metadata.uid").String() != p.before[name].uid {
+				return fmt.Errorf("waiting for node-info identity and booted version for %s", name)
 			}
-			p.ids[id] = true
 			p.identity[name] = id
 			return nil
 		}); err != nil {
 			return err
 		}
+		if p.ids[p.identity[name]] {
+			return errors.New("the two workers published the same Nebraska identity")
+		}
+		p.ids[p.identity[name]] = true
+	}
+	for _, w := range p.workers {
+		name := w.node("local")
 		// The local Flex controller serves Machine goals through a ConfigMap.
 		// Project the corresponding inventory independently, as AKS-RP does.
 		version, err := p.kubectl("get", "node", name, "-o", "jsonpath={.status.nodeInfo.kubeletVersion}")
