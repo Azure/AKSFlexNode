@@ -120,7 +120,7 @@ func TestReadRegularFileInRoot(t *testing.T) {
 
 func TestWriteFileInRoot(t *testing.T) {
 	t.Parallel()
-	for _, name := range []string{"replace", "relative directory symlink", "escape", "directory destination"} {
+	for _, name := range []string{"replace", "empty content", "relative directory symlink", "escape", "directory destination"} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			dir := t.TempDir()
@@ -161,7 +161,11 @@ func TestWriteFileInRoot(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			err = WriteFileInRoot(root, path, []byte("new"), 0o600)
+			content := []byte("new")
+			if name == "empty content" {
+				content = nil
+			}
+			err = WriteFileInRoot(root, path, content, 0o600)
 			if (err != nil) != wantErr {
 				t.Fatalf("WriteFileInRoot = %v, want error %v", err, wantErr)
 			}
@@ -176,7 +180,7 @@ func TestWriteFileInRoot(t *testing.T) {
 				return
 			}
 			got, err := root.ReadFile(path)
-			if err != nil || string(got) != "new" {
+			if err != nil || string(got) != string(content) {
 				t.Fatalf("published file = %q, %v", got, err)
 			}
 			info, err := root.Stat(path)
