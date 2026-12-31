@@ -2,7 +2,11 @@ package npd
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 
@@ -11,6 +15,32 @@ import (
 	"github.com/Azure/unbounded/pkg/agent/isolation"
 	"github.com/Azure/unbounded/pkg/agent/preflight"
 )
+
+func TestDownloadUsesInstalledVersion(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	binaryPath := filepath.Join(dir, npdBinaryPath)
+	if err := os.MkdirAll(filepath.Dir(binaryPath), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(t.TempDir(), "version-argument")
+	binary := []byte(fmt.Sprintf("#!/bin/sh\necho \"$1\" > %q\necho %s\n", marker, DefaultVersion))
+	if err := os.WriteFile(binaryPath, binary, 0o755); err != nil { //nolint:gosec // executable test fixture
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := Download(slog.Default(), &config.Config{}, isolation.DirRoot{Dir: dir}).Do(ctx); err != nil {
+		t.Fatalf("matching version should skip the canceled download: %v", err)
+	}
+	if args, err := os.ReadFile(marker); err != nil || string(args) != "--version\n" {
+		t.Fatalf("version probe argument = %q, %v", args, err)
+	}
+	err := Download(slog.Default(), &config.Config{Npd: config.NPDConfig{Version: "v0.0.0"}}, isolation.DirRoot{Dir: dir}).Do(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("mismatched version should attempt the canceled download: %v", err)
+	}
+}
 
 func TestConstructDownloadSource(t *testing.T) {
 	t.Parallel()

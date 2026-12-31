@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -468,6 +469,53 @@ func TestRecoverContainerAgentUpgrade(t *testing.T) {
 				t.Errorf("signal after recovery = %#v, %v; want the failure recorded", signal, err)
 			}
 		})
+	}
+}
+
+func TestWorkerSyncRejectsEscapingDirectoryAndFIFO(t *testing.T) {
+	t.Parallel()
+	dir, outside := t.TempDir(), t.TempDir()
+	root := filepath.Join(dir, "worker")
+	if err := os.MkdirAll(filepath.Join(root, "usr/local"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	hostFile := filepath.Join(outside, "aks-flex-node")
+	if err := os.WriteFile(hostFile, []byte("host content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "usr/local/bin")); err != nil {
+		t.Fatal(err)
+	}
+	running := writeTestFile(t, filepath.Join(dir, "running"), "agent")
+	convergence := &ContainerConvergence{
+		log:               discardLogger(),
+		runningExecutable: func() (string, error) { return running, nil },
+		nspawnBinaryPath:  func(string) string { return filepath.Join(root, workerBinaryRelativePath) },
+	}
+	if err := convergence.SyncActiveWorker("kube1"); err == nil {
+		t.Fatal("synchronized through escaping directory symlink")
+	}
+	if content, err := os.ReadFile(hostFile); err != nil || string(content) != "host content" {
+		t.Fatalf("host file = %q, %v", content, err)
+	}
+	if err := os.Remove(filepath.Join(root, "usr/local/bin")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "usr/local/bin"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	fifo := filepath.Join(root, workerBinaryRelativePath)
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := filesHaveEqualWorkerSHA256(running, fifo); err == nil {
+		t.Fatal("accepted worker FIFO as agent binary")
+	}
+	if err := convergence.SyncActiveWorker("kube1"); err != nil {
+		t.Fatalf("replace worker FIFO: %v", err)
+	}
+	if content, err := os.ReadFile(fifo); err != nil || string(content) != "agent" {
+		t.Fatalf("replaced FIFO = %q, %v", content, err)
 	}
 }
 

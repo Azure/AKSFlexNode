@@ -42,7 +42,7 @@ func Start(log *slog.Logger, cfg *config.Config, root isolation.NodeRoot, nodeSt
 		return disabledTask{name: "start-npd", log: log}
 	}
 
-	binaryPath := "/" + npdBinaryPath
+	binaryPath := filepath.Join("/", npdBinaryPath)
 	if mode == isolation.ModeNone {
 		binaryPath = root.Path(binaryPath)
 	}
@@ -81,11 +81,15 @@ func (t *startTask) ensureServiceFile() (updated bool, err error) {
 		return false, fmt.Errorf("render npd service template: %w", err)
 	}
 
-	hostServicePath := t.root.Path(filepath.Join("/etc/systemd/system", systemdUnitNPD))
+	root, servicePath, err := utilio.OpenNodePath(t.root, filepath.Join("/etc/systemd/system", systemdUnitNPD))
+	if err != nil {
+		return false, fmt.Errorf("open npd service path: %w", err)
+	}
+	defer root.Close() //nolint:errcheck // read/write result is authoritative
 
-	current, err := os.ReadFile(hostServicePath) //nolint:gosec // path is constructed, not user input
+	current, err := utilio.ReadRegularFileInRoot(root, servicePath, 64<<10)
 	switch {
-	case errors.Is(err, os.ErrNotExist):
+	case errors.Is(err, os.ErrNotExist), errors.Is(err, utilio.ErrFileTooLarge):
 		// fall through to create
 	case err != nil:
 		return false, err
@@ -95,7 +99,7 @@ func (t *startTask) ensureServiceFile() (updated bool, err error) {
 		}
 	}
 
-	if err := utilio.InstallFile(hostServicePath, &buf, 0o644); err != nil { //nolint:gosec // service files must be world-readable
+	if err := utilio.WriteFileInRoot(root, servicePath, buf.Bytes(), 0o644); err != nil { //nolint:gosec // service files must be world-readable
 		return false, err
 	}
 	return true, nil

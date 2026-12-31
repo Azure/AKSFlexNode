@@ -25,6 +25,7 @@ const (
 	npdBinaryPath = "opt/aks-flex-node/bin/node-problem-detector"
 
 	npdConfigPath = "/etc/node-problem-detector/kernel-monitor.json"
+	npdMaxBytes   = 1 << 30
 
 	npdArtifactCheckName = "npd-artifact"
 	npdArtifactTarget    = "node-problem-detector artifact"
@@ -75,18 +76,28 @@ func Download(log *slog.Logger, cfg *config.Config, root isolation.NodeRoot) pha
 func (t *downloadTask) Name() string { return "download-npd" }
 
 func (t *downloadTask) Do(ctx context.Context) error {
-	hostBinaryPath := t.root.Path(npdBinaryPath)
-	hostConfigPath := t.root.Path(npdConfigPath)
-
-	if versionMatch(hostBinaryPath, t.version) {
+	if versionMatch(t.root.Path(npdBinaryPath), t.version) {
 		return nil // already installed at correct version
 	}
+
+	root, binaryPath, err := utilio.OpenNodePath(t.root, npdBinaryPath)
+	if err != nil {
+		return fmt.Errorf("open npd binary path: %w", err)
+	}
+	defer root.Close() //nolint:errcheck // read/write result is authoritative
+
+	configRoot, configPath, err := utilio.OpenNodePath(t.root, npdConfigPath)
+	if err != nil {
+		return fmt.Errorf("open npd config path: %w", err)
+	}
+	defer configRoot.Close() //nolint:errcheck // write result is authoritative
 
 	downloadSource, err := constructDownloadSource(t.cfg, t.version)
 	if err != nil {
 		return fmt.Errorf("construct npd download source: %w", err)
 	}
 
+	installedBinary, installedConfig := false, false
 	for tarFile, err := range downloadSource.DecompressTarGz(ctx) {
 		if err != nil {
 			return fmt.Errorf("decompress npd tar: %w", err)
@@ -94,18 +105,23 @@ func (t *downloadTask) Do(ctx context.Context) error {
 
 		switch tarFile.Name {
 		case "bin/node-problem-detector":
-			if err := utilio.InstallFile(hostBinaryPath, tarFile.Body, 0o755); err != nil { //nolint:gosec // binary must be executable
+			if err := utilio.InstallFileInRoot(root, binaryPath, tarFile.Body, 0o755, npdMaxBytes); err != nil { //nolint:gosec // binary must be executable
 				return fmt.Errorf("install npd binary: %w", err)
 			}
+			installedBinary = true
 		case "config/kernel-monitor.json":
-			if err := utilio.InstallFile(hostConfigPath, tarFile.Body, 0o644); err != nil { //nolint:gosec // config must be readable
+			if err := utilio.InstallFileInRoot(configRoot, configPath, tarFile.Body, 0o644, npdMaxBytes); err != nil { //nolint:gosec // config must be readable
 				return fmt.Errorf("install npd config: %w", err)
 			}
+			installedConfig = true
 		default:
 			continue
 		}
 	}
 
+	if !installedBinary || !installedConfig {
+		return fmt.Errorf("npd artifact is missing the binary or config")
+	}
 	return nil
 }
 

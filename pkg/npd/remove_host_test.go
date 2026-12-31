@@ -137,6 +137,9 @@ func TestRemoveHostDisablesBeforeRemovingArtifacts(t *testing.T) {
 	t.Parallel()
 
 	root := none.Root{HostRoot: filepath.Join(t.TempDir(), "host.[worker]+")}
+	if err := os.MkdirAll(root.HostRoot, 0o750); err != nil {
+		t.Fatal(err)
+	}
 	unit := renderHostUnit(t, root)
 	binary := root.Path(npdBinaryPath)
 	config := root.Path(npdConfigPath)

@@ -230,6 +230,30 @@ func copyExecutable(sourcePath, targetPath string) (err error) {
 	return utilio.InstallFileWithLimitedSize(targetPath, source, upgradeBinaryMode, upgradeMaxBinaryBytes)
 }
 
+const workerBinaryRelativePath = "usr/local/bin/aks-flex-node"
+
+func openWorkerBinaryRoot(targetPath string) (*os.Root, string, error) {
+	rootPath, ok := strings.CutSuffix(filepath.Clean(targetPath), "/"+workerBinaryRelativePath)
+	if !ok || !filepath.IsAbs(rootPath) || rootPath == "/" {
+		return nil, "", fmt.Errorf("invalid worker binary path %q", targetPath)
+	}
+	return utilio.OpenNodePath(isolation.DirRoot{Dir: rootPath}, workerBinaryRelativePath)
+}
+
+func copyWorkerExecutable(sourcePath, targetPath string) error {
+	root, relative, err := openWorkerBinaryRoot(targetPath)
+	if err != nil {
+		return err
+	}
+	defer root.Close()                 //nolint:errcheck // copy result is authoritative
+	source, err := os.Open(sourcePath) //nolint:gosec // source is the selected host agent binary
+	if err != nil {
+		return err
+	}
+	defer source.Close() //nolint:errcheck // copy result is authoritative
+	return utilio.InstallFileInRoot(root, relative, source, upgradeBinaryMode, upgradeMaxBinaryBytes)
+}
+
 func replaceSymlink(linkPath, targetPath string) error {
 	if err := os.MkdirAll(filepath.Dir(linkPath), 0o750); err != nil {
 		return err
