@@ -104,6 +104,9 @@ func InstallFileInRoot(root *os.Root, filename string, r io.Reader, perm os.File
 		copyErr = fmt.Errorf("%w: %d bytes exceeds limit %d", ErrFileTooLarge, n, maxBytes)
 	}
 	if copyErr == nil {
+		copyErr = f.Chmod(perm)
+	}
+	if copyErr == nil {
 		copyErr = f.Sync()
 	}
 	if err := errors.Join(copyErr, f.Close()); err != nil {

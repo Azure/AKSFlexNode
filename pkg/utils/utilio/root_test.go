@@ -4,11 +4,55 @@ import (
 	"crypto/sha256"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
 )
+
+func TestInstallFileInRootPreservesMode(t *testing.T) {
+	t.Parallel()
+	const childEnv = "AKS_FLEX_NODE_TEST_RESTRICTIVE_UMASK"
+	if os.Getenv(childEnv) != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestInstallFileInRootPreservesMode$")
+		cmd.Env = append(os.Environ(), childEnv+"=1")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("restrictive umask test failed: %v\n%s", err, output)
+		}
+		return
+	}
+	syscall.Umask(0o027)
+
+	for _, tc := range []struct {
+		name  string
+		perm  os.FileMode
+		write func(*os.Root, string, os.FileMode) error
+	}{
+		{"executable", 0o755, func(root *os.Root, path string, perm os.FileMode) error {
+			return InstallFileInRoot(root, path, strings.NewReader("binary"), perm, 1024)
+		}},
+		{"config", 0o644, func(root *os.Root, path string, perm os.FileMode) error {
+			return WriteFileInRoot(root, path, []byte("config"), perm)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root, err := os.OpenRoot(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+			if err := tc.write(root, "subdir/file", tc.perm); err != nil {
+				t.Fatal(err)
+			}
+			info, err := root.Stat("subdir/file")
+			if err != nil || info.Mode().Perm() != tc.perm {
+				t.Fatalf("mode = %v, %v; want %v", info, err, tc.perm)
+			}
+		})
+	}
+}
 
 func TestSHA256RegularFile(t *testing.T) {
 	t.Parallel()
